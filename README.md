@@ -7,7 +7,7 @@ crops, flips and rotates.
 ## Install
 
 ```sh
-vman install github.com/zikue/valk-image
+vman install github.com/0xlorenz/valk-image
 ```
 
 ## Basic usage
