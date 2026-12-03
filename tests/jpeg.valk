@@ -109,3 +109,39 @@ test "JPEG: odd sizes and flat colors" {
     assert(max_diff(flat, flat_back) <= 3)
     assert(mem.equals(flat_back.row(0), flat_back.row(8)))
 }
+
+test "JPEG: XMP APP1 before EXIF APP1, CMYK/YCCK decoding, and zero-width error" {
+    // Insert a non-EXIF XMP APP1 segment right after SOI of photo-orient-6.jpg
+    let orig = asset("photo-orient-6.jpg")
+    let xmp = "http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta/>"
+    let with_xmp = ByteBuffer.new(orig.bytes + xmp.bytes + 4)
+    with_xmp.write(orig.range(0, 2))
+    with_xmp.write("\xff\xe1")
+    with_xmp.write_u16_be((xmp.bytes + 2).to(u16))
+    with_xmp.write(xmp)
+    with_xmp.write(orig.range(2, orig.bytes - 2))
+    assert(image.jpeg_orientation(with_xmp) == 6)
+    let oriented = image.decode_jpeg(with_xmp) !!
+    assert(oriented.width == 29 && oriented.height == 37)
+
+    // 4-component CMYK (Adobe transform=0) and YCCK (Adobe transform=2) with K=0 and K>0
+    let cmyk_files = Array[String]{ "photo-cmyk.jpg", "photo-ycck.jpg" }
+    each cmyk_files as name {
+        let img = image.decode_jpeg(asset(name)) !!
+        assert(img.width == 16 && img.height == 16 && img.channels == 3)
+        // Q1: (220, 40, 40), Q2: (40, 200, 60), Q3 (K=50): (44, 92, 205), Q4 (K=80): (168, 134, 100)
+        assert(img.get(2, 2, 0) > 210 && img.get(2, 2, 1) < 50 && img.get(2, 2, 2) < 50)
+        assert(img.get(12, 2, 0) < 50 && img.get(12, 2, 1) > 190 && img.get(12, 2, 2) < 70)
+        assert(img.get(2, 12, 0) < 55 && img.get(2, 12, 1) > 80 && img.get(2, 12, 1) < 105 && img.get(2, 12, 2) > 195)
+        assert(img.get(12, 12, 0) > 158 && img.get(12, 12, 0) < 178 && img.get(12, 12, 1) > 124 && img.get(12, 12, 1) < 144 && img.get(12, 12, 2) > 90 && img.get(12, 12, 2) < 110)
+    }
+
+    // Zero width in SOF must throw invalid (not too_large)
+    let zero_w = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x00\x01\x01\x11\x00\xff\xd9"
+    let failed = false
+    image.decode_jpeg(zero_w) ! {
+        assert(E is .invalid)
+        failed = true
+    }
+    assert(failed)
+}

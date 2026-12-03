@@ -1,0 +1,380 @@
+use valk.compress
+use valk.fs
+use valk.mem
+
+/// Inspects the header of `data` and returns its `ImageInfo` without decoding pixels.
+///
+/// Throws `invalid` for unknown or malformed headers, or `unsupported` for valid files
+/// using unsupported features (such as OS/2 BMP or arithmetic-coded JPEG).
++ fn probe(data: local &[u8]) ImageInfo !ImageError {
+    if is_png(data) : return probe_png(data, false) !>
+    if is_jpeg(data) : return probe_jpeg(data) !>
+    if is_webp(data) : return probe_webp(data, false) !>
+    if is_gif(data) : return probe_gif(data) !>
+    if is_bmp(data) : return probe_bmp(data) !>
+    throw .invalid("Unknown image format")
+}
+
+/// Inspects the header of the image file at `path` without decoding pixels.
+///
+/// For PNG, JPEG, WebP and BMP, only the leading header bytes are read from disk unless
+/// large metadata segments precede the image header. GIF files are scanned across block
+/// headers to determine whether they are animated.
+///
+/// Throws `invalid` when the file cannot be read or is malformed.
++ fn probe_file(path: String) ImageInfo !ImageError {
+    let stream = fs.stream(path) ! throw .invalid("Cannot read " + path + ": " + E.to_string())
+    defer stream.close() ! {}
+
+    let buf = ByteBuffer.new(4096)
+    let chunk = [u8]{ 0 x 4096 }
+    let n = stream.read(chunk) ! throw .invalid("Cannot read " + path + ": " + E.to_string())
+    if n > 0 : buf.write(chunk.view(0, n))
+    let eof = n < chunk.length
+
+    if !eof {
+        let info = try_probe_partial(buf)
+        if isset(info) : return info
+    }
+
+    // Read more bytes when metadata is large (e.g. huge EXIF/ICC before JPEG SOF) or for GIF
+    let scratch = [u8]{ 0 x 65536 }
+    while !eof {
+        let got = stream.read(scratch) ! throw .invalid("Cannot read " + path + ": " + E.to_string())
+        if got == 0 {
+            eof = true
+            break
+        }
+        buf.write(scratch.view(0, got))
+        if got < scratch.length : eof = true
+        if !eof && !is_gif(buf) {
+            let info = try_probe_partial(buf)
+            if isset(info) : return info
+        }
+    }
+    return probe(buf) !>
+}
+
+fn try_probe_partial(buf: local &[u8]) ?ImageInfo {
+    if is_png(buf) : return probe_png(buf, true) ! return null
+    if is_webp(buf) : return probe_webp(buf, true) ! return null
+    if is_bmp(buf) : return probe_bmp(buf) ! return null
+    if is_jpeg(buf) : return probe_jpeg(buf) ! return null
+    return null
+}
+
+fn probe_png(data: local &[u8], partial: bool) ImageInfo !ImageError {
+    if !is_png(data) : throw .invalid("Not a PNG file")
+    let pos: uint = 8
+    let width: uint = 0
+    let height: uint = 0
+    let bit_depth: u8 = 0
+    let color_type: u8 = 0
+    let interlace: u8 = 0
+    let seen_header = false
+    let seen_plte = false
+    let has_trns = false
+    while pos + 12 <= data.length {
+        let length = read_u32_be(data, pos).to(uint)
+        let type = data.view(pos + 4, 4)
+        if mem.equals(type, "IDAT") || mem.equals(type, "IEND") {
+            break
+        }
+        if pos + 12 + length > data.length {
+            if partial : throw .invalid("Need more PNG header data")
+            throw .invalid("Truncated PNG chunk")
+        }
+        let body = data.view(pos + 8, length)
+        let crc = read_u32_be(data, pos + 8 + length)
+        if crc != compress.crc32(body, compress.crc32(type)) : throw .invalid("Bad CRC in PNG chunk")
+        if mem.equals(type, "IHDR") {
+            if seen_header : throw .invalid("Duplicate IHDR chunk")
+            if length != 13 : throw .invalid("IHDR chunk has the wrong size")
+            width = read_u32_be(body, 0).to(uint)
+            height = read_u32_be(body, 4).to(uint)
+            bit_depth = body[8]
+            color_type = body[9]
+            if body[10] != 0 || body[11] != 0 : throw .invalid("Unknown compression or filter method")
+            interlace = body[12]
+            seen_header = true
+            // Color types 4 and 6 always have alpha and never use tRNS
+            if color_type == 4 || color_type == 6 : break
+        } else if mem.equals(type, "PLTE") {
+            if length == 0 || length % 3 != 0 || length > 768 : throw .invalid("PLTE chunk has an invalid size")
+            seen_plte = true
+        } else if mem.equals(type, "tRNS") {
+            has_trns = true
+        }
+        pos += 12 + length
+    }
+    if !seen_header : throw .invalid("Missing IHDR chunk")
+    if interlace > 1 : throw .invalid("Unknown interlace method")
+    if width == 0 || height == 0 : throw .invalid("Empty PNG image")
+    let out_channels: u8 = 0
+    if color_type == 0 {
+        out_channels = has_trns ? 4 : 1
+    } else if color_type == 2 {
+        out_channels = has_trns ? 4 : 3
+    } else if color_type == 3 {
+        if !seen_plte && !partial : throw .invalid("Palette image without a PLTE chunk")
+        out_channels = has_trns ? 4 : 3
+    } else if color_type == 4 || color_type == 6 {
+        out_channels = 4
+    } else {
+        throw .invalid("Unknown color type")
+    }
+    if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 && bit_depth != 16 : throw .invalid("Unknown bit depth")
+    if (color_type == 2 || color_type == 4 || color_type == 6) && bit_depth < 8 : throw .invalid("Bit depth too small for the color type")
+    if color_type == 3 && bit_depth == 16 : throw .invalid("16-bit palette")
+    return ImageInfo {
+        format: Format.png
+        width: width
+        height: height
+        channels: out_channels
+        has_alpha: out_channels == 4
+        orientation: 1
+        animated: false
+    }
+}
+
+fn probe_jpeg(data: local &[u8]) ImageInfo !ImageError {
+    if !is_jpeg(data) : throw .invalid("Not a JPEG file")
+    let pos: uint = 2
+    let width: uint = 0
+    let height: uint = 0
+    let count: uint = 0
+    let orientation: uint = 1
+    let seen_frame = false
+    while pos + 2 <= data.length {
+        if data[pos] != 0xff : throw .invalid("Bad JPEG marker")
+        while pos < data.length && data[pos] == 0xff : pos++
+        if pos >= data.length : break
+        let marker = data[pos++]
+        if marker == 0xd9 || marker == 0xda : break
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) : continue
+        if pos + 2 > data.length : throw .invalid("Truncated JPEG segment")
+        let length = (data[pos].to(uint) << 8) | data[pos + 1].to(uint)
+        if length < 2 || pos + length > data.length : throw .invalid("Truncated JPEG segment")
+        let segment = data.view(pos + 2, length - 2)
+        pos += length
+        if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+            if seen_frame : throw .invalid("Multiple frame headers")
+            if segment.length < 6 : throw .invalid("Bad frame header")
+            if segment[0] != 8 : throw .unsupported(segment[0].to(uint).to(String) + "-bit samples")
+            height = (segment[1].to(uint) << 8) | segment[2].to(uint)
+            width = (segment[3].to(uint) << 8) | segment[4].to(uint)
+            count = segment[5].to(uint)
+            if height == 0 : throw .unsupported("Height defined by a DNL marker")
+            if width == 0 : throw .invalid("Empty JPEG frame")
+            if count != 1 && count != 3 && count != 4 : throw .unsupported(count.to(String) + "-component JPEG")
+            seen_frame = true
+        } else if marker == 0xc3 || marker == 0xc7 || marker == 0xcb || marker == 0xcf {
+            throw .unsupported("Lossless JPEG")
+        } else if marker == 0xc5 || marker == 0xc6 || marker == 0xc9 || marker == 0xca || marker == 0xcd || marker == 0xce {
+            throw .unsupported("Arithmetic-coded or hierarchical JPEG")
+        } else if marker == 0xe1 {
+            if segment.length >= 14 && mem.equals(segment.view(0, 6), "Exif\x00\x00") {
+                let o = exif_orientation(segment)
+                if o != 1 : orientation = o
+            }
+        }
+    }
+    if !seen_frame : throw .invalid("Missing frame header")
+    return ImageInfo {
+        format: Format.jpeg
+        width: width
+        height: height
+        channels: count == 1 ? 1 : 3
+        has_alpha: false
+        orientation: orientation
+        animated: false
+    }
+}
+
+fn probe_webp(data: local &[u8], partial: bool) ImageInfo !ImageError {
+    if !is_webp(data) : throw .invalid("Not a WebP file")
+    let riff_size = read_u32_le(data, 4).to(uint)
+    let end = riff_size + 8 < data.length ? riff_size + 8 : data.length
+    let pos: uint = 12
+    while pos + 8 <= end {
+        let fourcc = data.view(pos, 4)
+        let size = read_u32_le(data, pos + 4).to(uint)
+        if !partial && pos + 8 + size > end : throw .invalid("Truncated WebP chunk")
+        let avail = pos + 8 + size <= end ? size : end - (pos + 8)
+        let body = data.view(pos + 8, avail)
+        if mem.equals(fourcc, "VP8X") {
+            if size < 10 || body.length < 10 : throw .invalid("Bad VP8X chunk")
+            let has_alpha = (body[0] & 0x10) != 0
+            let animated = (body[0] & 0x02) != 0
+            let width = read_u24_le(body, 4) + 1
+            let height = read_u24_le(body, 7) + 1
+            return ImageInfo {
+                format: Format.webp
+                width: width
+                height: height
+                channels: has_alpha ? 4 : 3
+                has_alpha: has_alpha
+                orientation: 1
+                animated: animated
+            }
+        } else if mem.equals(fourcc, "VP8L") {
+            if size < 5 || body.length < 5 || body[0] != 0x2f : throw .invalid("Bad VP8L header")
+            let bits = read_u32_le(body, 1).to(uint)
+            if ((bits >> 29) & 7) != 0 : throw .invalid("Unknown VP8L version")
+            let width = (bits & 0x3fff) + 1
+            let height = ((bits >> 14) & 0x3fff) + 1
+            let has_alpha = ((bits >> 28) & 1) == 1
+            return ImageInfo {
+                format: Format.webp
+                width: width
+                height: height
+                channels: has_alpha ? 4 : 3
+                has_alpha: has_alpha
+                orientation: 1
+                animated: false
+            }
+        } else if mem.equals(fourcc, "VP8 ") {
+            if size < 10 || body.length < 10 : throw .invalid("Truncated VP8 frame")
+            let tag = body[0].to(uint) | (body[1].to(uint) << 8) | (body[2].to(uint) << 16)
+            if (tag & 1) != 0 : throw .unsupported("VP8 inter frame")
+            if body[3] != 0x9d || body[4] != 0x01 || body[5] != 0x2a : throw .invalid("Bad VP8 start code")
+            let width = body[6].to(uint) | ((body[7] & 0x3f).to(uint) << 8)
+            let height = body[8].to(uint) | ((body[9] & 0x3f).to(uint) << 8)
+            if width == 0 || height == 0 : throw .invalid("Empty VP8 frame")
+            return ImageInfo {
+                format: Format.webp
+                width: width
+                height: height
+                channels: 3
+                has_alpha: false
+                orientation: 1
+                animated: false
+            }
+        }
+        if pos + 8 + size > end : throw .invalid("Truncated WebP chunk")
+        pos += 8 + size + (size % 2)
+    }
+    throw .invalid("WebP without image data")
+}
+
+fn probe_gif(data: local &[u8]) ImageInfo !ImageError {
+    if !is_gif(data) : throw .invalid("Not a GIF")
+    let input = GifInput { pos: 6 }
+    let width = input.u16(data) !>
+    let height = input.u16(data) !>
+    let packed = input.byte(data) !>
+    input.byte(data) !>
+    input.byte(data) !>
+    if width == 0 || height == 0 : throw .invalid("The GIF has no size")
+    if (packed & 0x80) != 0 {
+        let pal_size: uint = 3 * (1 << ((packed & 7) + 1).to(uint))
+        if input.pos + pal_size > data.length : throw .invalid("The GIF ends early")
+        input.pos += pal_size
+    }
+    let frames: uint = 0
+    let has_alpha = false
+    while true {
+        let block = input.byte(data) ! {
+            if frames > 0 : break
+            throw E
+        }
+        if block == 0x3B : break
+        if block == 0x21 {
+            let label = input.byte(data) !>
+            if label == 0xF9 {
+                let size = input.byte(data) !>
+                if size < 4 : throw .invalid("A graphic control extension is too short")
+                let flags = input.byte(data) !>
+                if (flags & 1) != 0 : has_alpha = true
+                if input.pos + size.to(uint) - 1 > data.length : throw .invalid("The GIF ends early")
+                input.pos += size.to(uint) - 1
+                input.skip_blocks(data) !>
+            } else {
+                input.skip_blocks(data) !>
+            }
+            continue
+        }
+        if block != 0x2C {
+            if frames > 0 : break
+            throw .invalid("Unknown GIF block")
+        }
+        // Image descriptor: 9 bytes (left, top, w, h, packed)
+        if input.pos + 9 > data.length {
+            if frames > 0 : break
+            throw .invalid("The GIF ends early")
+        }
+        let img_packed = data[input.pos + 8]
+        input.pos += 9
+        if (img_packed & 0x80) != 0 {
+            let lct_size: uint = 3 * (1 << ((img_packed & 7) + 1).to(uint))
+            if input.pos + lct_size > data.length {
+                if frames > 0 : break
+                throw .invalid("The GIF ends early")
+            }
+            input.pos += lct_size
+        }
+        // Minimum LZW code size + sub-blocks
+        if input.pos >= data.length {
+            if frames > 0 : break
+            throw .invalid("The GIF ends early")
+        }
+        input.pos++
+        input.skip_blocks(data) ! {
+            if frames > 0 : break
+            throw E
+        }
+        frames++
+        if frames > 1 && has_alpha : break
+    }
+    if frames == 0 : throw .invalid("The GIF holds no image")
+    return ImageInfo {
+        format: Format.gif
+        width: width
+        height: height
+        channels: has_alpha ? 4 : 3
+        has_alpha: has_alpha
+        orientation: 1
+        animated: frames > 1
+    }
+}
+
+fn probe_bmp(data: local &[u8]) ImageInfo !ImageError {
+    if !is_bmp(data) : throw .invalid("Not a BMP file")
+    if data.length < 18 : throw .invalid("Truncated BMP header")
+    let header_size = read_u32_le(data, 14).to(uint)
+    if header_size < 40 : throw .unsupported("OS/2 bitmap header")
+    if data.length < 14 + 40 || 14 + header_size > data.length : throw .invalid("Truncated BMP header")
+    let width_raw = read_u32_le(data, 18).to(i32).to(int)
+    let height_raw = read_u32_le(data, 22).to(i32).to(int)
+    let bits = (data[28].to(uint) | (data[29].to(uint) << 8))
+    let compression = read_u32_le(data, 30).to(uint)
+    if width_raw <= 0 || height_raw == 0 : throw .invalid("Empty bitmap")
+    let width = width_raw.to(uint)
+    let height = (height_raw < 0 ? 0 - height_raw : height_raw).to(uint)
+    if compression == 1 || compression == 2 : throw .unsupported("Run-length encoded bitmap")
+    if compression == 4 || compression == 5 : throw .unsupported("JPEG or PNG inside a bitmap")
+    if compression != 0 && compression != 3 && compression != 6 : throw .invalid("Unknown bitmap compression")
+    if bits != 1 && bits != 4 && bits != 8 && bits != 16 && bits != 24 && bits != 32 : throw .invalid("Unknown bit depth")
+    let has_alpha = false
+    if (compression == 3 || compression == 6) && bits >= 16 {
+        let at: uint = 14 + 40
+        let need: uint = (compression == 6 || header_size >= 56) ? 16 : 12
+        if at + need > data.length : throw .invalid("Missing bit-field masks")
+        if compression == 6 || header_size >= 56 {
+            has_alpha = read_u32_le(data, at + 12) != 0
+        }
+    }
+    return ImageInfo {
+        format: Format.bmp
+        width: width
+        height: height
+        channels: has_alpha ? 4 : 3
+        has_alpha: has_alpha
+        orientation: 1
+        animated: false
+    }
+}
+
+fn read_u24_le(data: local &[u8], at: uint) uint {
+    return data[at].to(uint) | (data[at + 1].to(uint) << 8) | (data[at + 2].to(uint) << 16)
+}

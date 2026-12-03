@@ -41,10 +41,15 @@ test "WebP: lossy files with an alpha plane" {
 }
 
 test "WebP: unsupported and malformed files are reported" {
-    image.decode_webp(asset("webp-anim.webp")) ! {
+    // A VP8 inter-frame (bit 0 of frame tag set) throws unsupported
+    let inter = "RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x01\x00\x00\x9d\x01\x2a\x01\x00\x01\x00\x00\x00"
+    let inter_failed = false
+    image.decode_webp(inter) ! {
         assert(E is .unsupported)
-        assert(E.message.contains("Animated"))
+        assert(E.message.contains("inter"))
+        inter_failed = true
     }
+    assert(inter_failed)
     let data = asset("webp-lossy-rgb.webp")
     image.decode_webp(data.range(0, data.bytes / 2)) ! assert(E is .invalid)
     let lossless = asset("webp-ll-rgb.webp")
@@ -52,6 +57,134 @@ test "WebP: unsupported and malformed files are reported" {
     image.decode_webp("RIFF\x00\x00\x00\x00WEBP") ! assert(E is .invalid)
     image.decode_webp("not webp") ! assert(E is .invalid)
     assert(!image.is_webp("RIFF"))
+}
+
+test "WebP: animated files decode and encode" {
+    // Existing animated WebP fixture: 2 frames, 37x29, 100ms each, loops forever (0)
+    let first = image.decode_webp(asset("webp-anim.webp")) !!
+    assert(first.width == 37 && first.height == 29 && first.channels == 3)
+    assert(first.get(0, 0, 0) == 124 && first.get(0, 0, 1) == 92 && first.get(0, 0, 2) == 78)
+
+    let anim = image.decode_webp_animation(asset("webp-anim.webp")) !!
+    assert(anim.frames.length == 2 && anim.loops == 0)
+    let f0 = anim.frames.get(0) !!
+    let f1 = anim.frames.get(1) !!
+    assert(f0.delay_ms == 100 && f1.delay_ms == 100)
+    assert(mem.equals(f0.image.pixels, first.pixels))
+    assert(f1.image.get(0, 0, 0) == 94 && f1.image.get(0, 0, 1) == 94 && f1.image.get(0, 0, 2) == 94)
+
+    // Still WebP decoded via decode_webp_animation gives a 1-frame animation
+    let still = image.decode_webp_animation(asset("webp-ll-rgb.webp")) !!
+    assert(still.frames.length == 1 && still.frames.get(0) !!.image.width == 37)
+
+    // Animated lossless WebP round-trip with alpha and loop count
+    let a0 = image.Image.new(12, 10, 4) !!
+    a0.fill(.{ 255, 0, 0, 255 })
+    a0.fill_rect(2, 2, 4, 4, .{ 0, 255, 0, 128 })
+    let a1 = image.Image.new(12, 10, 4) !!
+    a1.fill(.{ 0, 0, 255, 200 })
+    let src_anim = image.Animation {
+        frames: .{ image.Frame { image: a0, delay_ms: 150 }, image.Frame { image: a1, delay_ms: 250 } }
+        loops: 4
+    }
+    let ll_bytes = src_anim.encode_webp_lossless() !!
+    let ll_back = image.decode_webp_animation(ll_bytes) !!
+    assert(ll_back.loops == 4 && ll_back.frames.length == 2)
+    assert(ll_back.frames.get(0) !!.delay_ms == 150 && ll_back.frames.get(1) !!.delay_ms == 250)
+    assert(mem.equals(ll_back.frames.get(0) !!.image.pixels, a0.pixels))
+    assert(mem.equals(ll_back.frames.get(1) !!.image.pixels, a1.pixels))
+
+    // Animated lossy WebP round-trip keeps alpha exact and colors close
+    let lossy_bytes = src_anim.encode_webp(90) !!
+    let lossy_back = image.decode_webp_animation(lossy_bytes) !!
+    assert(lossy_back.loops == 4 && lossy_back.frames.length == 2)
+    assert(lossy_back.frames.get(0) !!.image.channels == 4)
+    assert(lossy_back.frames.get(0) !!.image.get(3, 3, 3) == 128)
+    assert(lossy_back.frames.get(1) !!.image.get(0, 0, 3) == 200)
+    assert(mean_diff(lossy_back.frames.get(0) !!.image, a0) < 10.0)
+
+    // Empty or mismatched frame animations throw range
+    let empty_failed = false
+    image.Animation {}.encode_webp() ! {
+        assert(E is .range)
+        empty_failed = true
+    }
+    assert(empty_failed)
+    let mismatch_failed = false
+    image.Animation { frames: .{ image.Frame { image: a0 }, image.Frame { image: image.Image.new(8, 8, 3) !! } } }.encode_webp_lossless() ! {
+        assert(E is .range)
+        mismatch_failed = true
+    }
+    assert(mismatch_failed)
+
+    // Sub-canvas ANMF frame with offset, alpha blending, and disposal
+    let base = image.Image.new(8, 8, 4) !!
+    base.fill(.{ 0, 0, 255, 255 })
+    let patch = image.Image.new(4, 4, 4) !!
+    patch.fill(.{ 255, 0, 0, 128 })
+    let base_webp = base.encode_webp_lossless() !!
+    let patch_webp = patch.encode_webp_lossless() !!
+    // Extract raw VP8L chunk body (starts after RIFF(4)+size(4)+WEBP(4)+VP8L(4)+size(4) = 20)
+    let base_vp8l = base_webp.range(20, base_webp.bytes - 20)
+    let patch_vp8l = patch_webp.range(20, patch_webp.bytes - 20)
+
+    let anmf0 = ByteBuffer.new(64)
+    // x=0, y=0, w=8, h=8, dur=50, flags=0x02 (no blend, no dispose)
+    anmf0.write("\x00\x00\x00\x00\x00\x00\x07\x00\x00\x07\x00\x00\x32\x00\x00\x02")
+    anmf0.write("VP8L")
+    anmf0.write_u32_le(base_vp8l.bytes.to(u32))
+    anmf0.write(base_vp8l)
+    if (base_vp8l.bytes & 1) == 1 : anmf0.write_byte(0)
+
+    let anmf1 = ByteBuffer.new(64)
+    // x=2 (1*2), y=2 (1*2), w=4, h=4, dur=60, flags=0x01 (alpha blend=0, dispose=1)
+    anmf1.write("\x01\x00\x00\x01\x00\x00\x03\x00\x00\x03\x00\x00\x3c\x00\x00\x01")
+    anmf1.write("VP8L")
+    anmf1.write_u32_le(patch_vp8l.bytes.to(u32))
+    anmf1.write(patch_vp8l)
+    if (patch_vp8l.bytes & 1) == 1 : anmf1.write_byte(0)
+
+    let anmf2 = ByteBuffer.new(64)
+    // x=0, y=0, w=4, h=4, dur=70, flags=0x00 (alpha blend onto disposed canvas)
+    anmf2.write("\x00\x00\x00\x00\x00\x00\x03\x00\x00\x03\x00\x00\x46\x00\x00\x00")
+    anmf2.write("VP8L")
+    anmf2.write_u32_le(patch_vp8l.bytes.to(u32))
+    anmf2.write(patch_vp8l)
+    if (patch_vp8l.bytes & 1) == 1 : anmf2.write_byte(0)
+
+    let riff = ByteBuffer.new(256)
+    let riff_payload = 4 + 18 + 14 + (8 + anmf0.length + (anmf0.length & 1)) + (8 + anmf1.length + (anmf1.length & 1)) + (8 + anmf2.length + (anmf2.length & 1))
+    riff.write("RIFF")
+    riff.write_u32_le(riff_payload.to(u32))
+    riff.write("WEBP")
+    // VP8X: animated + alpha, 8x8
+    riff.write("VP8X\x0a\x00\x00\x00\x12\x00\x00\x00\x07\x00\x00\x07\x00\x00")
+    // ANIM: bg=0, loops=2
+    riff.write("ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x02\x00")
+    riff.write("ANMF")
+    riff.write_u32_le(anmf0.length.to(u32))
+    riff.write(anmf0)
+    if (anmf0.length & 1) == 1 : riff.write_byte(0)
+    riff.write("ANMF")
+    riff.write_u32_le(anmf1.length.to(u32))
+    riff.write(anmf1)
+    if (anmf1.length & 1) == 1 : riff.write_byte(0)
+    riff.write("ANMF")
+    riff.write_u32_le(anmf2.length.to(u32))
+    riff.write(anmf2)
+    if (anmf2.length & 1) == 1 : riff.write_byte(0)
+
+    let comp = image.decode_webp_animation(riff) !!
+    assert(comp.loops == 2 && comp.frames.length == 3)
+    // Frame 1 blended semi-transparent red onto blue at (2..6, 2..6)
+    let cf1 = comp.frames.get(1) !!.image
+    assert(cf1.get(3, 3, 0) >= 127 && cf1.get(3, 3, 0) <= 129 && cf1.get(3, 3, 2) >= 126 && cf1.get(3, 3, 2) <= 128 && cf1.get(3, 3, 3) == 255)
+    assert(cf1.get(0, 0, 2) == 255 && cf1.get(0, 0, 0) == 0)
+    // Frame 1 had dispose=1 on (2..6, 2..6), so frame 2 sees transparent (0,0,0,0) at (5,5)
+    let cf2 = comp.frames.get(2) !!.image
+    assert(cf2.get(5, 5, 3) == 0)
+    // And (2,2) was disposed to transparent then blended with patch -> (255,0,0,128)
+    assert(cf2.get(2, 2, 0) == 255 && cf2.get(2, 2, 2) == 0 && cf2.get(2, 2, 3) == 128)
 }
 
 // Decoding the image's lossless encoding gives back every byte

@@ -1,3 +1,4 @@
+use valk.io
 use valk.math
 use valk.mem
 
@@ -7,44 +8,120 @@ use valk.mem
 // reconstruction, so later predictions start from exactly what a decoder will see. Token
 // probabilities are fitted to the image in a counting pass before anything is written.
 
+// Maximum size of VP8 partition 0 (19-bit field in the 24-bit frame tag)
+value VP8_MAX_PARTITION0 (524287)
+
 extend Image {
     /// Encodes the image as a lossy WebP at `quality`, from 0 (smallest) to 100 (best).
     ///
     /// The alpha of an RGBA image is kept exactly, in an alpha chunk beside the lossy color.
     /// Throws `range` when a side exceeds 16383 pixels, the format's limit.
     + fn encode_webp(quality: uint (75)) String !ImageError {
-        if this.width > 16383 || this.height > 16383 : throw .range("Lossy WebP images are limited to 16383 pixels per side")
-        let encoder = Vp8Encoder.new(this, quality_index(quality > 100 ? 100 : quality))
-        let frame = encoder.encode()
-        if this.channels != 4 : return webp_file("VP8 ", frame)
-        let alpha = [uint]{ 0 x this.width * this.height }
-        let opaque = true
-        each alpha as _, i {
-            let a = this.pixels[i * 4 + 3]
-            if a != 255 : opaque = false
-            alpha[i] = a.to(uint) << 8
-        }
-        if opaque : return webp_file("VP8 ", frame)
-        // Alpha as a lossless image stream in the green channel, without a VP8L header
-        let chunk = ByteBuffer.new(alpha.length / 4 + 16)
-        chunk.write_byte(1)
-        chunk.write(lossless_stream(alpha, this.width, this.height))
-        let out = ByteBuffer.new(frame.length + chunk.length + 64)
-        out.write("RIFF")
-        out.write_u32_le((4 + 18 + 8 + chunk.length + (chunk.length & 1) + 8 + frame.length + (frame.length & 1)).to(u32))
-        out.write("WEBP")
-        let header = ByteBuffer.new(10)
-        header.write_byte(0x10)
-        header.write_byte(0)
-        header.write_byte(0)
-        header.write_byte(0)
-        header.write_little_endian(this.width - 1, 3)
-        header.write_little_endian(this.height - 1, 3)
-        write_chunk(out, "VP8X", header)
-        write_chunk(out, "ALPH", chunk)
-        write_chunk(out, "VP8 ", frame)
+        let out = ByteBuffer.new(this.pixels.length / 4 + 128)
+        this.encode_webp_into(out, quality) !>
         return out.into_string()
     }
+
+    /// Writes the image as a lossy WebP to `out` and returns the bytes written; see
+    /// `encode_webp`.
+    + fn encode_webp_into(out: io.Writer, quality: uint (75)) uint !ImageError {
+        if this.width > 16383 || this.height > 16383 : throw .range("Lossy WebP images are limited to 16383 pixels per side")
+        let q = quality_index(quality > 100 ? 100 : quality)
+        let frame = encode_vp8_frame(this, q) !>
+        let alpha_chunk = encode_vp8_alpha(this)
+        if !isset(alpha_chunk) {
+            return write_webp_file_to(out, "VP8 ", frame) ! throw .invalid("Write failed: " + E.to_string())
+        }
+        let hdr = ByteBuffer.new(12 + 18)
+        hdr.write("RIFF")
+        hdr.write_u32_le((4 + 18 + 8 + alpha_chunk.length + (alpha_chunk.length & 1) + 8 + frame.length + (frame.length & 1)).to(u32))
+        hdr.write("WEBP")
+        let vp8x = ByteBuffer.new(10)
+        vp8x.write_byte(0x10)
+        vp8x.write_byte(0)
+        vp8x.write_byte(0)
+        vp8x.write_byte(0)
+        vp8x.write_little_endian(this.width - 1, 3)
+        vp8x.write_little_endian(this.height - 1, 3)
+        write_chunk(hdr, "VP8X", vp8x)
+        let written = write_all(out, hdr) ! throw .invalid("Write failed: " + E.to_string())
+        written += write_chunk_to(out, "ALPH", alpha_chunk) ! throw .invalid("Write failed: " + E.to_string())
+        written += write_chunk_to(out, "VP8 ", frame) ! throw .invalid("Write failed: " + E.to_string())
+        return written
+    }
+}
+
+extend Animation {
+    /// Encodes the animation as an animated lossy WebP at `quality` (0..100).
+    ///
+    /// Alpha channels are preserved losslessly alongside the lossy color frames.
+    /// Every frame must have the same dimensions (at most 16383 pixels per side).
+    /// Throws `range` for an animation without frames, mismatched frame sizes, or a side
+    /// over 16383 pixels.
+    + fn encode_webp(quality: uint (75)) String !ImageError {
+        let first = this.frames.get(0) ! throw .range("An animation needs a frame")
+        let out = ByteBuffer.new(first.image.pixels.length / 4 + 128)
+        this.encode_webp_into(out, quality) !>
+        return out.into_string()
+    }
+
+    /// Writes the animation as an animated lossy WebP to `out` and returns the bytes written;
+    /// see `encode_webp`.
+    + fn encode_webp_into(out: io.Writer, quality: uint (75)) uint !ImageError {
+        let first = this.frames.get(0) ! throw .range("An animation needs a frame")
+        let width = first.image.width
+        let height = first.image.height
+        if width > 16383 || height > 16383 : throw .range("Lossy WebP images are limited to 16383 pixels per side")
+        let q = quality_index(quality > 100 ? 100 : quality)
+        let has_alpha = false
+        let anmf_chunks = Array[ByteBuffer]{}
+        let frames_bytes: uint = 0
+        each this.frames as frame, i {
+            let img = frame.image
+            if img.width != width || img.height != height : throw .range("Frame " + i + " is " + img.width + "x" + img.height + ", the first is " + width + "x" + height)
+            let vp8 = encode_vp8_frame(img, q) !>
+            let alpha = encode_vp8_alpha(img)
+            if isset(alpha) : has_alpha = true
+            let extra: uint = isset(alpha) ? 8 + alpha.length + (alpha.length & 1) : 0
+            let anmf = ByteBuffer.new(16 + extra + 8 + vp8.length + 1)
+            write_anmf_header(anmf, width, height, frame.delay_ms)
+            if isset(alpha) : write_chunk(anmf, "ALPH", alpha)
+            write_chunk(anmf, "VP8 ", vp8)
+            frames_bytes += 8 + anmf.length + (anmf.length & 1)
+            anmf_chunks.append(anmf)
+        }
+        return write_webp_anim_to(out, width, height, this.loops, has_alpha, anmf_chunks, frames_bytes) ! throw .invalid("Write failed: " + E.to_string())
+    }
+}
+
+fn encode_vp8_frame(img: Image, q: uint) ByteBuffer !ImageError {
+    let encoder = Vp8Encoder.new(img, q, true)
+    let frame = encoder.encode() ! {
+        if E is .too_large && encoder.used_4x4 {
+            // Re-encode using 16x16 intra modes only so partition 0 fits in 19 bits
+            let fallback = Vp8Encoder.new(img, q, false)
+            return fallback.encode() !>
+        }
+        throw E
+    }
+    return frame
+}
+
+fn encode_vp8_alpha(img: Image) ?ByteBuffer {
+    if img.channels != 4 : return null
+    let alpha = [u32]{ 0 x img.width * img.height }
+    let opaque = true
+    each alpha as _, i {
+        let a = img.pixels[i * 4 + 3]
+        if a != 255 : opaque = false
+        alpha[i] = (a.to(uint) << 8).to(u32)
+    }
+    if opaque : return null
+    // Alpha as a lossless image stream in the green channel, without a VP8L header
+    let chunk = ByteBuffer.new(alpha.length / 4 + 16)
+    chunk.write_byte(1)
+    chunk.write(lossless_stream(alpha, img.width, img.height))
+    return chunk
 }
 
 // libwebp's mapping from quality to the quantizer index, without its per-segment spread
@@ -318,6 +395,8 @@ class Vp8Encoder {
     u: mut &[u8]
     v: mut &[u8]
     q: uint
+    allow_4x4: bool (true)
+    used_4x4: bool (false)
     // Dequantization steps as the decoder has them: y1 dc/ac, y2 dc/ac, uv dc/ac
     steps: mut &[int] ([int]{ 0 x 6 })
     lambda_i4: f64 (0)
@@ -341,10 +420,10 @@ class Vp8Encoder {
     // The bits of the last coding tried
     bits: f64 (0)
 
-    static fn new(img: Image, q: uint) SELF {
+    static fn new(img: Image, q: uint, allow_4x4: bool) SELF {
         let mbw = (img.width + 15) >> 4
         let mbh = (img.height + 15) >> 4
-        let rec = Vp8Decoder { data: [u8]{ 0 x 0 } }
+        let rec = Vp8Decoder {}
         rec.width = img.width
         rec.height = img.height
         rec.mbw = mbw
@@ -368,6 +447,7 @@ class Vp8Encoder {
             u: [u8]{ 0 x mbw * 8 * mbh * 8 }
             v: [u8]{ 0 x mbw * 8 * mbh * 8 }
             q: q
+            allow_4x4: allow_4x4
             rec: rec
             modes: [u8]{ 0 x mbw * mbh * MB_MODES }
             levels: [i16]{ 0 x mbw * mbh * MB_LEVELS }
@@ -447,7 +527,7 @@ class Vp8Encoder {
         }
     }
 
-    fn encode() ByteBuffer {
+    fn encode() ByteBuffer !ImageError {
         // Choose every macroblock's modes and levels, reconstructing as a decoder will
         let rec = this.rec
         this.mby = 0
@@ -520,7 +600,7 @@ class Vp8Encoder {
         if skipped > 0 : first.put_bits(skip_prob, 8)
         let header = Vp8Sink { encoder: first, probs: probs, costs: costs }
         let up_modes = [uint]{ 0 x this.mbw * 4 }
-        let left_modes = [uint]{ 0 x 4 }
+        let left_modes: [uint x 4] = { 0... }
         let mb: uint = 0
         while mb < total_mbs {
             let mbx = mb % this.mbw
@@ -554,6 +634,10 @@ class Vp8Encoder {
             mb++
         }
         let first_bytes = first.finish()
+        // VP8 stores partition 0 size in 19 bits of the frame tag (max 524,287 bytes)
+        if first_bytes.length > VP8_MAX_PARTITION0 {
+            throw .too_large("VP8 first partition exceeds 524287 bytes")
+        }
 
         // The token partition
         let tokens = BoolEncoder { out: ByteBuffer.new(total_mbs * 64 + 1024) }
@@ -646,7 +730,7 @@ class Vp8Encoder {
         let levels = this.mb_levels
         each levels as _, i : levels[i] = 0
 
-        // The 16x16 mode with the best score, then 4x4 blocks if they beat it
+        // The 16x16 mode with the best score, then 4x4 blocks if allowed and they beat it
         let best16: uint = PRED_DC
         let best16_score: f64 = -1
         let mode: uint = 0
@@ -659,11 +743,12 @@ class Vp8Encoder {
             mode++
         }
         let y16_score = this.code_y16(best16) + this.lambda_mode * this.bits
-        let use_4x4 = this.code_y4(y16_score)
+        let use_4x4 = this.allow_4x4 ? this.code_y4(y16_score) : false
         if !use_4x4 : this.code_y16(best16)
         let m = mb * MB_MODES
         this.modes[m] = use_4x4 ? MODE_4X4 : best16.to(u8)
         if use_4x4 {
+            this.used_4x4 = true
             let n: uint = 0
             while n < 16 {
                 this.modes[m + 1 + n] = rec.pred_y4[n].to(u8)
@@ -785,8 +870,8 @@ class Vp8Encoder {
         let total = this.lambda_mode * this.sink.costs[256 - 145]
         let lnz = rec.left_nz & 0x0f
         let unz = rec.up_nz[mbx] & 0x0f
-        let above = [uint]{ 0 x 4 }
-        let left = [uint]{ 0 x 4 }
+        let above: [uint x 4] = { 0... }
+        let left: [uint x 4] = { 0... }
         i = 0
         while i < 4 {
             above[i] = rec.up_pred[mbx * 4 + i]
@@ -1009,7 +1094,7 @@ fn put_chroma_tokens(sink: Vp8Sink, levels: local &[i16], at: uint, left: uint, 
 
 // libwebp's second-order transform of the 16 luma DCs (raster block order) into `out`
 fn forward_wht(dc: local &[int], out: local mut &[int]) {
-    let tmp = [int]{ 0 x 16 }
+    let tmp: [int x 16] = { 0... }
     let i: uint = 0
     while i < 4 {
         let a0 = dc[i * 4] + dc[i * 4 + 2]

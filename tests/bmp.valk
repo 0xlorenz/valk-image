@@ -65,3 +65,51 @@ test "BMP: encoding round-trips every channel count exactly" {
         assert(mem.equals(back.pixels, expect.pixels))
     }
 }
+
+test "BMP: BI_ALPHABITFIELDS with 40-byte header and non-contiguous mask rejection" {
+    // 1x1 32-bit BI_ALPHABITFIELDS (compression=6) with 40-byte header + 16-byte masks
+    let buf = ByteBuffer.new(128)
+    buf.write("BM")
+    buf.write_u32_le(74) // total size: 14 + 40 + 16 + 4
+    buf.write_u32_le(0)
+    buf.write_u32_le(70) // pixel offset: 14 + 40 + 16
+    buf.write_u32_le(40) // BITMAPINFOHEADER
+    buf.write_u32_le(1)  // width
+    buf.write_u32_le(1)  // height
+    buf.write_u16_le(1)  // planes
+    buf.write_u16_le(32) // bpp
+    buf.write_u32_le(6)  // BI_ALPHABITFIELDS
+    buf.write_u32_le(4)  // image size
+    buf.write_u32_le(0)
+    buf.write_u32_le(0)
+    buf.write_u32_le(0)
+    buf.write_u32_le(0)
+    // Masks: R, G, B, A
+    buf.write_u32_le(0x00ff0000)
+    buf.write_u32_le(0x0000ff00)
+    buf.write_u32_le(0x000000ff)
+    buf.write_u32_le(0xff000000)
+    // One pixel: B=30, G=20, R=10, A=128
+    buf.write_byte(30)
+    buf.write_byte(20)
+    buf.write_byte(10)
+    buf.write_byte(128)
+
+    let img = image.decode_bmp(buf) !!
+    assert(img.channels == 4 && img.get(0, 0, 0) == 10 && img.get(0, 0, 1) == 20 && img.get(0, 0, 2) == 30 && img.get(0, 0, 3) == 128)
+
+    // Non-contiguous mask (0x00ff00ff for R) must be rejected as invalid
+    let bad = ByteBuffer.new(128)
+    bad.write(buf)
+    // Overwrite mask_r at offset 54 with 0x00ff00ff
+    bad.set(54, 0xff)
+    bad.set(55, 0x00)
+    bad.set(56, 0xff)
+    bad.set(57, 0x00)
+    let failed = false
+    image.decode_bmp(bad) ! {
+        assert(E is .invalid)
+        failed = true
+    }
+    assert(failed)
+}

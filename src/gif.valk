@@ -1,3 +1,4 @@
+use valk.io
 use valk.mem
 
 /// One picture of an animation: the whole canvas as it shows at that moment.
@@ -27,7 +28,12 @@ use valk.mem
 ///
 /// The result is RGBA when the frame has transparent pixels, RGB otherwise.
 + fn decode_gif(data: local &[u8]) Image !ImageError {
-    let animation = read_gif(data, true) !>
+    return decode_gif_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes a GIF's first frame like `decode_gif`, enforcing `options`.
++ fn decode_gif_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    let animation = read_gif(data, true, options) !>
     let first = animation.frames.get(0) ! throw .invalid("The GIF holds no image")
     return first.image
 }
@@ -38,7 +44,13 @@ use valk.mem
 /// The frames are RGBA when any of them has transparent pixels, RGB otherwise. A file that ends
 /// after its first frame keeps the frames that were complete.
 + fn decode_gif_animation(data: local &[u8]) Animation !ImageError {
-    return read_gif(data, false) !>
+    return decode_gif_animation_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes every frame of a GIF like `decode_gif_animation`, enforcing `options`
+/// (including `max_frames` and `max_pixels`).
++ fn decode_gif_animation_with(data: local &[u8], options: DecodeOptions) Animation !ImageError {
+    return read_gif(data, false, options) !>
 }
 
 // A position in the file
@@ -71,7 +83,7 @@ class GifInput {
     }
 }
 
-fn read_gif(data: local &[u8], first_only: bool) Animation !ImageError {
+fn read_gif(data: local &[u8], first_only: bool, options: DecodeOptions) Animation !ImageError {
     if !is_gif(data) : throw .invalid("Not a GIF")
     let input = GifInput { pos: 6 }
     let width = input.u16(data) !>
@@ -80,7 +92,8 @@ fn read_gif(data: local &[u8], first_only: bool) Animation !ImageError {
     input.byte(data) !> // background colour; browsers show transparency instead
     input.byte(data) !> // pixel aspect ratio
     if width == 0 || height == 0 : throw .invalid("The GIF has no size")
-    check_dimensions(width, height, 4) !>
+    check_decode_limits(width, height, options) !>
+    let max_pixels = effective_max_pixels(options)
     let global_palette: ?String = null
     if (packed & 0x80) != 0 : global_palette = input.bytes(data, 3 * (1 << ((packed & 7) + 1).to(uint))) !>
 
@@ -140,8 +153,11 @@ fn read_gif(data: local &[u8], first_only: bool) Animation !ImageError {
             if animation.frames.length > 0 : break
             throw .invalid("Unknown GIF block")
         }
+        if !first_only && options.max_frames > 0 && animation.frames.length >= options.max_frames {
+            throw .too_large("The GIF exceeds max_frames")
+        }
 
-        let frame = read_gif_frame(data, input, width, height, global_palette, transparent) ! {
+        let frame = read_gif_frame(data, input, global_palette, transparent, max_pixels) ! {
             if animation.frames.length > 0 : break
             throw E
         }
@@ -149,7 +165,7 @@ fn read_gif(data: local &[u8], first_only: bool) Animation !ImageError {
         // A frame larger than the canvas still costs its own size to decode
         let frame_pixels = frame.width * frame.height
         total_pixels += frame_pixels > canvas_size / 4 ? frame_pixels : canvas_size / 4
-        if total_pixels > MAX_PIXELS : throw .too_large("The frames of the GIF hold more than MAX_PIXELS pixels")
+        if total_pixels > max_pixels : throw .too_large("The frames of the GIF hold more than MAX_PIXELS pixels")
         // "Restore to previous" puts back the canvas from before this frame
         let before = disposal == 3 ? copy_bytes(canvas) : null
         frame.draw(canvas, width)
@@ -245,13 +261,14 @@ class GifFrame {
     }
 }
 
-fn read_gif_frame(data: local &[u8], input: GifInput, canvas_width: uint, canvas_height: uint, global_palette: ?String, transparent: int) GifFrame !ImageError {
+fn read_gif_frame(data: local &[u8], input: GifInput, global_palette: ?String, transparent: int, max_pixels: uint) GifFrame !ImageError {
     let left = input.u16(data) !>
     let top = input.u16(data) !>
     let width = input.u16(data) !>
     let height = input.u16(data) !>
     let packed = input.byte(data) !>
-    if width * height > MAX_PIXELS : throw .too_large("A frame of the GIF is too large")
+    if width == 0 || height == 0 : throw .invalid("A GIF frame has no size")
+    if width * height > max_pixels : throw .too_large("A frame of the GIF is too large")
     let palette = global_palette
     if (packed & 0x80) != 0 : palette = input.bytes(data, 3 * (1 << ((packed & 7) + 1).to(uint))) !>
     let colors = palette ?! throw .invalid("A GIF frame has no colour table")
@@ -266,7 +283,7 @@ fn read_gif_frame(data: local &[u8], input: GifInput, canvas_width: uint, canvas
 // The LZW code stream of a frame, spread over sub-blocks, decoded to `count` palette indexes.
 // Codes are read LSB first; a table entry is written back to front through its prefixes.
 fn gif_lzw_decode(data: local &[u8], input: GifInput, min_code_size: uint, count: uint) mut &[u8] !ImageError {
-    if min_code_size < 1 || min_code_size > 11 : throw .invalid("A GIF frame has an invalid LZW code size")
+    if min_code_size < 2 || min_code_size > 11 : throw .invalid("A GIF frame has an invalid LZW code size")
     let out = [u8]{ 0 x count }
     let prefix = [u16]{ 0 x 4096 }
     let suffix = [u8]{ 0 x 4096 }
@@ -397,15 +414,23 @@ extend Image {
     /// alpha below 128 become transparent. Throws `range` when a side exceeds 65535 pixels,
     /// the format's limit.
     + fn encode_gif(dither: bool (true)) String !ImageError {
+        let out = ByteBuffer.new(this.width * this.height / 2 + 1024)
+        this.encode_gif_into(out, dither) !>
+        return out.into_string()
+    }
+
+    /// Streams the image as a GIF to `out` and returns the bytes written; see `encode_gif`.
+    + fn encode_gif_into(out: io.Writer, dither: bool (true)) uint !ImageError {
         check_gif_size(this.width, this.height) !>
         let region = Region { x: 0, y: 0, width: this.width, height: this.height }
         let indexed = quantize(this, region, dither)
-        let out = ByteBuffer.new(this.width * this.height / 2 + 1024)
-        write_gif_screen(out, this.width, this.height, indexed)
-        if indexed.transparent >= 0 : write_gif_control(out, 0, 0, indexed.transparent)
-        write_gif_image(out, region, indexed, false)
-        out.write_byte(0x3B)
-        return out.into_string()
+        let s = StreamBuf.new(out, 4096)
+        write_gif_screen(s, this.width, this.height, indexed) ! throw .invalid("Write failed: " + E.to_string())
+        if indexed.transparent >= 0 : write_gif_control(s, 0, 0, indexed.transparent) ! throw .invalid("Write failed: " + E.to_string())
+        write_gif_image(s, region, indexed, false) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_byte(0x3B) ! throw .invalid("Write failed: " + E.to_string())
+        s.flush() ! throw .invalid("Write failed: " + E.to_string())
+        return s.written
     }
 }
 
@@ -419,6 +444,14 @@ extend Animation {
     /// of different sizes, or a side over 65535 pixels.
     + fn encode_gif(dither: bool (true)) String !ImageError {
         let first = this.frames.get(0) ! throw .range("An animation needs a frame")
+        let out = ByteBuffer.new(first.image.width * first.image.height / 2 + 1024)
+        this.encode_gif_into(out, dither) !>
+        return out.into_string()
+    }
+
+    /// Streams the animation as a GIF to `out` and returns the bytes written; see `encode_gif`.
+    + fn encode_gif_into(out: io.Writer, dither: bool (true)) uint !ImageError {
+        let first = this.frames.get(0) ! throw .range("An animation needs a frame")
         let width = first.image.width
         let height = first.image.height
         check_gif_size(width, height) !>
@@ -430,7 +463,7 @@ extend Animation {
             if img.width != width || img.height != height : throw .range("Frame " + i + " is " + img.width + "x" + img.height + ", the first is " + width + "x" + height)
             if !clear && has_transparency(img) : clear = true
         }
-        let out = ByteBuffer.new(width * height / 2 + 1024)
+        let s = StreamBuf.new(out, 4096)
         let previous: ?Image = null
         each this.frames as frame, i {
             let img = frame.image
@@ -439,16 +472,17 @@ extend Animation {
             else if isset(previous) : region = changed_region(previous, img)
             let indexed = quantize(img, region, dither)
             if i == 0 {
-                write_gif_screen(out, width, height, indexed)
-                if this.loops != 1 : write_gif_loops(out, this.loops == 0 ? 0 : this.loops - 1)
+                write_gif_screen(s, width, height, indexed) ! throw .invalid("Write failed: " + E.to_string())
+                if this.loops != 1 : write_gif_loops(s, this.loops == 0 ? 0 : this.loops - 1) ! throw .invalid("Write failed: " + E.to_string())
             }
             let delay = (frame.delay_ms + 5) / 10
-            write_gif_control(out, clear ? 2 : 1, delay > 65535 ? 65535 : delay, indexed.transparent)
-            write_gif_image(out, region, indexed, i > 0)
+            write_gif_control(s, clear ? 2 : 1, delay > 65535 ? 65535 : delay, indexed.transparent) ! throw .invalid("Write failed: " + E.to_string())
+            write_gif_image(s, region, indexed, i > 0) ! throw .invalid("Write failed: " + E.to_string())
             previous = img
         }
-        out.write_byte(0x3B)
-        return out.into_string()
+        s.write_byte(0x3B) ! throw .invalid("Write failed: " + E.to_string())
+        s.flush() ! throw .invalid("Write failed: " + E.to_string())
+        return s.written
     }
 }
 
@@ -554,95 +588,95 @@ fn gif_table_bits(indexed: Indexed) uint {
     return bits
 }
 
-fn write_gif_table(out: ByteBuffer, indexed: Indexed, bits: uint) {
-    out.write(indexed.palette.view(0, indexed.colors * 3))
+fn write_gif_table(out: StreamBuf, indexed: Indexed, bits: uint) !io.IoError {
+    if indexed.colors > 0 : out.write(indexed.palette.view(0, indexed.colors * 3)) !>
     let padding = ((1 << bits) - indexed.colors) * 3
     let i: uint = 0
     while i < padding {
-        out.write_byte(0)
+        out.write_byte(0) !>
         i++
     }
 }
 
 // The header and screen descriptor, with the first image's colours as the global table
-fn write_gif_screen(out: ByteBuffer, width: uint, height: uint, indexed: Indexed) {
+fn write_gif_screen(out: StreamBuf, width: uint, height: uint, indexed: Indexed) !io.IoError {
     let bits = gif_table_bits(indexed)
-    out.write("GIF89a")
-    out.write_u16_le(width.to(u16))
-    out.write_u16_le(height.to(u16))
-    out.write_byte((0xF0 | (bits - 1)).to(u8))
-    out.write_byte(0) // background colour
-    out.write_byte(0) // pixel aspect ratio
-    write_gif_table(out, indexed, bits)
+    out.write("GIF89a") !>
+    out.write_u16_le(width.to(u16)) !>
+    out.write_u16_le(height.to(u16)) !>
+    out.write_byte((0xF0 | (bits - 1)).to(u8)) !>
+    out.write_byte(0) !> // background colour
+    out.write_byte(0) !> // pixel aspect ratio
+    write_gif_table(out, indexed, bits) !>
 }
 
 // The NETSCAPE block: how often the animation repeats after it first plays, 0 for forever
-fn write_gif_loops(out: ByteBuffer, repeats: uint) {
-    out.write("\x21\xFF\x0BNETSCAPE2.0\x03\x01")
-    out.write_u16_le((repeats > 65535 ? 65535 : repeats).to(u16))
-    out.write_byte(0)
+fn write_gif_loops(out: StreamBuf, repeats: uint) !io.IoError {
+    out.write("\x21\xFF\x0BNETSCAPE2.0\x03\x01") !>
+    out.write_u16_le((repeats > 65535 ? 65535 : repeats).to(u16)) !>
+    out.write_byte(0) !>
 }
 
 // A graphic control extension for the next image
-fn write_gif_control(out: ByteBuffer, disposal: uint, delay: uint, transparent: int) {
-    out.write("\x21\xF9\x04")
-    out.write_byte(((disposal << 2) | (transparent >= 0 ? 1 : 0)).to(u8))
-    out.write_u16_le(delay.to(u16))
-    out.write_byte(transparent >= 0 ? transparent.to(u8) : 0)
-    out.write_byte(0)
+fn write_gif_control(out: StreamBuf, disposal: uint, delay: uint, transparent: int) !io.IoError {
+    out.write("\x21\xF9\x04") !>
+    out.write_byte(((disposal << 2) | (transparent >= 0 ? 1 : 0)).to(u8)) !>
+    out.write_u16_le(delay.to(u16)) !>
+    out.write_byte(transparent >= 0 ? transparent.to(u8) : 0) !>
+    out.write_byte(0) !>
 }
 
 // An image descriptor, its colour table when `local`, and its compressed pixels
-fn write_gif_image(out: ByteBuffer, region: Region, indexed: Indexed, local: bool) {
+fn write_gif_image(out: StreamBuf, region: Region, indexed: Indexed, local: bool) !io.IoError {
     let bits = gif_table_bits(indexed)
-    out.write_byte(0x2C)
-    out.write_u16_le(region.x.to(u16))
-    out.write_u16_le(region.y.to(u16))
-    out.write_u16_le(region.width.to(u16))
-    out.write_u16_le(region.height.to(u16))
-    out.write_byte(local ? (0x80 | (bits - 1)).to(u8) : 0)
-    if local : write_gif_table(out, indexed, bits)
-    gif_lzw_encode(out, indexed.indexes, bits < 2 ? 2 : bits)
+    out.write_byte(0x2C) !>
+    out.write_u16_le(region.x.to(u16)) !>
+    out.write_u16_le(region.y.to(u16)) !>
+    out.write_u16_le(region.width.to(u16)) !>
+    out.write_u16_le(region.height.to(u16)) !>
+    out.write_byte(local ? (0x80 | (bits - 1)).to(u8) : 0) !>
+    if local : write_gif_table(out, indexed, bits) !>
+    gif_lzw_encode(out, indexed.indexes, bits < 2 ? 2 : bits) !>
 }
 
 // Codes packed from the low bit up into sub-blocks of at most 255 bytes
 class GifCodes {
-    out: ByteBuffer
+    out: StreamBuf
     block: mut &[u8] ([u8]{ 0 x 255 })
     used: uint (0)
     bits: uint (0)
     bit_count: uint (0)
 
-    fn emit(code: uint, size: uint) {
+    fn emit(code: uint, size: uint) !io.IoError {
         this.bits = this.bits | (code << this.bit_count)
         this.bit_count += size
         while this.bit_count >= 8 {
-            this.push(this.bits.to(u8))
+            this.push(this.bits.to(u8)) !>
             this.bits = this.bits >> 8
             this.bit_count -= 8
         }
     }
-    fn push(byte: u8) {
+    fn push(byte: u8) !io.IoError {
         this.block[this.used++] = byte
         if this.used < 255 : return
-        this.out.write_byte(255)
-        this.out.write(this.block)
+        this.out.write_byte(255) !>
+        this.out.write(this.block) !>
         this.used = 0
     }
     // Writes what is left and the empty block that ends the data
-    fn finish() {
-        if this.bit_count > 0 : this.push(this.bits.to(u8))
+    fn finish() !io.IoError {
+        if this.bit_count > 0 : this.push(this.bits.to(u8)) !>
         if this.used > 0 {
-            this.out.write_byte(this.used.to(u8))
-            this.out.write(this.block.view(0, this.used))
+            this.out.write_byte(this.used.to(u8)) !>
+            this.out.write(this.block.view(0, this.used)) !>
         }
-        this.out.write_byte(0)
+        this.out.write_byte(0) !>
     }
 }
 
 // Compresses palette indexes as GIF's LZW
-fn gif_lzw_encode(out: ByteBuffer, indexes: local &[u8], min_code_size: uint) {
-    out.write_byte(min_code_size.to(u8))
+fn gif_lzw_encode(out: StreamBuf, indexes: local &[u8], min_code_size: uint) !io.IoError {
+    out.write_byte(min_code_size.to(u8)) !>
     let clear = 1 << min_code_size
     // Strings seen so far: (prefix code << 8 | byte) + 1 to their code, open-addressed
     let keys = [u32]{ 0 x 8192 }
@@ -650,7 +684,7 @@ fn gif_lzw_encode(out: ByteBuffer, indexes: local &[u8], min_code_size: uint) {
     let next = clear + 2
     let code_size = min_code_size + 1
     let packer = GifCodes { out: out }
-    packer.emit(clear, code_size)
+    packer.emit(clear, code_size) !>
     if indexes.length > 0 {
         let prefix = indexes[0].to(uint)
         let i: uint = 1
@@ -663,7 +697,7 @@ fn gif_lzw_encode(out: ByteBuffer, indexes: local &[u8], min_code_size: uint) {
                 prefix = codes[slot].to(uint)
                 continue
             }
-            packer.emit(prefix, code_size)
+            packer.emit(prefix, code_size) !>
             if next < 4096 {
                 if next == (1 << code_size) : code_size++
                 keys[slot] = key.to(u32)
@@ -671,7 +705,7 @@ fn gif_lzw_encode(out: ByteBuffer, indexes: local &[u8], min_code_size: uint) {
                 next++
             } else {
                 // The table is full: start over
-                packer.emit(clear, code_size)
+                packer.emit(clear, code_size) !>
                 let k: uint = 0
                 while k < 8192 : keys[k++] = 0
                 next = clear + 2
@@ -679,8 +713,8 @@ fn gif_lzw_encode(out: ByteBuffer, indexes: local &[u8], min_code_size: uint) {
             }
             prefix = byte
         }
-        packer.emit(prefix, code_size)
+        packer.emit(prefix, code_size) !>
     }
-    packer.emit(clear + 1, code_size)
-    packer.finish()
+    packer.emit(clear + 1, code_size) !>
+    packer.finish() !>
 }

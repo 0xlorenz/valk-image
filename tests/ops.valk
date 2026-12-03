@@ -125,4 +125,189 @@ test "Image: fit and cover" {
     assert(c.width == 50 && c.height == 50)
     let c2 = tall.cover(30, 20, image.Filter.box) !!
     assert(c2.width == 30 && c2.height == 20)
+
+    // fit(0, ...) and cover(0, ...) must throw range, never return 1x1
+    let fit_zero_w = false
+    wide.fit(0, 50) ! {
+        assert(E is .range)
+        fit_zero_w = true
+    }
+    assert(fit_zero_w)
+    let fit_zero_h = false
+    wide.fit(50, 0) ! {
+        assert(E is .range)
+        fit_zero_h = true
+    }
+    assert(fit_zero_h)
+
+    // Huge dimensions must not overflow uint arithmetic
+    let big_fit = wide.fit(1000000000000, 50) !!
+    assert(big_fit.width == 100 && big_fit.height == 50)
+    let big_cover_failed = false
+    wide.cover(1000000000000, 1000000000000) ! {
+        assert(E is .too_large)
+        big_cover_failed = true
+    }
+    assert(big_cover_failed)
+}
+
+test "Image: from_pixels, get_pixel, row_view, and crop overflow" {
+    let raw = [u8]{ 10, 20, 30, 40, 50, 60 }
+    let img = image.Image.from_pixels(2, 1, 3, raw) !!
+    assert(img.width == 2 && img.height == 1 && img.channels == 3)
+    let px = img.get_pixel(1, 0)
+    assert(px.length == 3 && px[0] == 40 && px[1] == 50 && px[2] == 60)
+    let rv = img.row_view(0)
+    assert(rv.length == 6 && rv[0] == 10 && rv[5] == 60)
+
+    let bad_len = false
+    image.Image.from_pixels(2, 2, 3, raw) ! {
+        assert(E is .range)
+        bad_len = true
+    }
+    assert(bad_len)
+
+    // Overflowing x + width must fail with range, never wrap around
+    let overflow_x = false
+    img.crop(0xffffffffffffffff, 0, 1, 1) ! {
+        assert(E is .range)
+        overflow_x = true
+    }
+    assert(overflow_x)
+    let overflow_y = false
+    img.crop(0, 0xffffffffffffffff, 1, 1) ! {
+        assert(E is .range)
+        overflow_y = true
+    }
+    assert(overflow_y)
+}
+
+test "Image: in-place and buffer-reusing transforms" {
+    let img = sample_image()
+
+    let fh = img.clone()
+    fh.flip_horizontal_in_place()
+    assert(mem.equals(fh.pixels, img.flip_horizontal().pixels))
+
+    let fv = img.clone()
+    fv.flip_vertical_in_place()
+    assert(mem.equals(fv.pixels, img.flip_vertical().pixels))
+
+    let r180 = img.clone()
+    r180.rotate_180_in_place()
+    assert(mem.equals(r180.pixels, img.rotate_180().pixels))
+    assert(mem.equals(img.rotate_180().pixels, img.rotate_90().rotate_90().pixels))
+
+    // crop_into reuses caller buffer
+    let cropped = image.Image.new(2, 2, 3) !!
+    img.crop_into(1, 0, 2, 2, cropped) !!
+    assert(mem.equals(cropped.pixels, (img.crop(1, 0, 2, 2) !!).pixels))
+    let bad_crop_dst = false
+    img.crop_into(1, 0, 2, 2, image.Image.new(1, 2, 3) !!) ! {
+        assert(E is .range)
+        bad_crop_dst = true
+    }
+    assert(bad_crop_dst)
+
+    // convert_into across 1/3/4 channels
+    let dst_rgba = image.Image.new(3, 2, 4) !!
+    img.convert_into(dst_rgba) !!
+    assert(mem.equals(dst_rgba.pixels, img.to_rgba().pixels))
+    let dst_gray = image.Image.new(3, 2, 1) !!
+    dst_rgba.convert_into(dst_gray) !!
+    assert(mem.equals(dst_gray.pixels, dst_rgba.to_gray().pixels))
+    let dst_rgb = image.Image.new(3, 2, 3) !!
+    dst_gray.convert_into(dst_rgb) !!
+    assert(mem.equals(dst_rgb.pixels, dst_gray.to_rgb().pixels))
+    let bad_conv = false
+    img.convert_into(image.Image.new(2, 2, 3) !!) ! {
+        assert(E is .range)
+        bad_conv = true
+    }
+    assert(bad_conv)
+
+    // resize_into reuses caller buffer
+    let dst_res = image.Image.new(7, 5, 3) !!
+    img.resize_into(dst_res, image.Filter.bilinear) !!
+    assert(mem.equals(dst_res.pixels, (img.resize(7, 5, image.Filter.bilinear) !!).pixels))
+    let bad_res = false
+    img.resize_into(image.Image.new(7, 5, 4) !!) ! {
+        assert(E is .range)
+        bad_res = true
+    }
+    assert(bad_res)
+}
+
+test "Image: RGBA resize premultiplies alpha and picks smaller pass order" {
+    // White opaque left half next to transparent black right half: resizing must not
+    // darken the white color along the transparent edge
+    let img = image.Image.new(4, 4, 4) !!
+    img.fill_rect(0, 0, 2, 4, .{ 255, 255, 255, 255 })
+    let filters = Array[image.Filter]{ image.Filter.box, image.Filter.bilinear, image.Filter.bicubic, image.Filter.lanczos }
+    each filters as f {
+        let down = img.resize(2, 2, f) !!
+        assert(down.get(0, 0, 0) == 255 && down.get(0, 0, 1) == 255 && down.get(0, 0, 2) == 255)
+        let mid = img.resize(3, 3, f) !!
+        // Center column has partial alpha (~128), RGB must stay bright white (not ~128 gray!)
+        assert(mid.get(1, 1, 3) > 0 && mid.get(1, 1, 3) < 255)
+        assert(mid.get(1, 1, 0) >= 250 && mid.get(1, 1, 1) >= 250 && mid.get(1, 1, 2) >= 250)
+    }
+
+    // Flat semi-transparent RGBA stays exact through two-pass resize
+    let semi = image.Image.new(6, 5, 4) !!
+    semi.fill(.{ 200, 100, 50, 128 })
+    let resized = semi.resize(11, 9, image.Filter.bilinear) !!
+    assert(resized.get(5, 4, 0) == 200 && resized.get(5, 4, 1) == 100 && resized.get(5, 4, 2) == 50 && resized.get(5, 4, 3) == 128)
+
+    // Pass order: 100x10000 -> 10000x100 would exceed MAX_PIXELS if rows were resampled first,
+    // but succeeds when columns are resampled first (100x100 intermediate)
+    let tall_strip = image.Image.new(100, 10000, 1) !!
+    tall_strip.fill(.{ 77 })
+    let wide_strip = tall_strip.resize(10000, 100, image.Filter.box) !!
+    assert(wide_strip.width == 10000 && wide_strip.height == 100 && wide_strip.get(5000, 50) == 77)
+}
+
+test "Image: fill, fill_rect, blit, flatten, and contain" {
+    let canvas = image.Image.new(10, 8, 4) !!
+    canvas.fill(.{ 10, 20, 30, 255 })
+    assert(canvas.get(0, 0, 0) == 10 && canvas.get(9, 7, 2) == 30 && canvas.get(9, 7, 3) == 255)
+
+    // fill_rect clips safely past the right/bottom edges
+    canvas.fill_rect(8, 6, 10, 10, .{ 200, 100, 50 })
+    assert(canvas.get(8, 6, 0) == 200 && canvas.get(9, 7, 1) == 100 && canvas.get(9, 7, 3) == 255)
+    assert(canvas.get(7, 6, 0) == 10)
+
+    // Semi-transparent overlay with Porter-Duff source-over blending + negative offset clipping
+    let sprite = image.Image.new(4, 4, 4) !!
+    sprite.fill(.{ 255, 0, 0, 128 })
+    let bg = image.Image.new(6, 6, 4) !!
+    bg.fill(.{ 0, 0, 255, 255 })
+    bg.blit(sprite, -2, -2, true)
+    // Top-left 2x2 is blended: R ~= 128, B ~= 127, A == 255
+    assert(bg.get(0, 0, 0) >= 127 && bg.get(0, 0, 0) <= 129)
+    assert(bg.get(0, 0, 2) >= 126 && bg.get(0, 0, 2) <= 128)
+    assert(bg.get(0, 0, 3) == 255)
+    // Outside the clipped sprite remains pure blue
+    assert(bg.get(2, 0, 0) == 0 && bg.get(2, 0, 2) == 255)
+
+    // blend=false overwrites including alpha
+    bg.blit(sprite, 2, 2, false)
+    assert(bg.get(2, 2, 0) == 255 && bg.get(2, 2, 2) == 0 && bg.get(2, 2, 3) == 128)
+
+    // flatten composites RGBA onto a background color and returns RGB
+    let flat_white = sprite.flatten()
+    assert(flat_white.channels == 3)
+    assert(flat_white.get(0, 0, 0) == 255 && flat_white.get(0, 0, 1) == 127 && flat_white.get(0, 0, 2) == 127)
+    let flat_black = sprite.flatten(.{ 0, 0, 0 })
+    assert(flat_black.get(0, 0, 0) == 128 && flat_black.get(0, 0, 1) == 0 && flat_black.get(0, 0, 2) == 0)
+
+    // contain letterboxes preserving aspect ratio
+    let wide = image.Image.new(40, 20, 3) !!
+    wide.fill(.{ 255, 0, 0 })
+    let boxed = wide.contain(20, 20, .{ 0, 0, 255 }, image.Filter.nearest) !!
+    assert(boxed.width == 20 && boxed.height == 20)
+    // Top/bottom 5px letterbox bars are blue, middle 10px band is red
+    assert(boxed.get(10, 0, 2) == 255 && boxed.get(10, 0, 0) == 0)
+    assert(boxed.get(10, 10, 0) == 255 && boxed.get(10, 10, 2) == 0)
+    assert(boxed.get(10, 19, 2) == 255 && boxed.get(10, 19, 0) == 0)
 }

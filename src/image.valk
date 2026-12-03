@@ -67,16 +67,24 @@ use valk.mem
         return (y * this.width + x) * this.channels.to(uint)
     }
 
-    /// Returns channel `channel` of pixel (`x`, `y`); panics outside the image.
+    /// Returns channel `channel` of pixel (`x`, `y`); panics outside the image or channel range.
     + fn get(x: uint, y: uint, channel: u8 (0)) u8 {
         if x >= this.width || y >= this.height : panic("Pixel outside the image")
+        if channel >= this.channels : panic("Channel outside the image")
         return this.pixels[this.offset(x, y) + channel.to(uint)]
     }
 
-    /// Sets channel `channel` of pixel (`x`, `y`); panics outside the image.
+    /// Sets channel `channel` of pixel (`x`, `y`); panics outside the image or channel range.
     + fn set(x: uint, y: uint, value: u8, channel: u8 (0)) {
         if x >= this.width || y >= this.height : panic("Pixel outside the image")
+        if channel >= this.channels : panic("Channel outside the image")
         this.pixels[this.offset(x, y) + channel.to(uint)] = value
+    }
+
+    /// Returns a read-only view of all channels of pixel (`x`, `y`); panics outside the image.
+    + fn get_pixel(x: uint, y: uint) &[u8] {
+        if x >= this.width || y >= this.height : panic("Pixel outside the image")
+        return this.pixels.view(this.offset(x, y), this.channels.to(uint))
     }
 
     /// Sets every channel of pixel (`x`, `y`) from `values`, one byte per channel.
@@ -96,6 +104,12 @@ use valk.mem
         return this.pixels.view(y * this.stride, this.stride)
     }
 
+    /// The bytes of row `y`, read-only.
+    + fn row_view(y: uint) &[u8] {
+        if y >= this.height : panic("Row outside the image")
+        return this.pixels.view(y * this.stride, this.stride)
+    }
+
     /// Returns a copy.
     + fn clone() SELF {
         let copy = [u8]{ 0 x this.pixels.length }
@@ -108,16 +122,27 @@ use valk.mem
     /// Throws `range` when the rectangle leaves the image or is empty.
     + fn crop(x: uint, y: uint, width: uint, height: uint) SELF !ImageError {
         if width == 0 || height == 0 : throw .range("Empty crop")
-        if x + width > this.width || y + height > this.height : throw .range("Crop outside the image")
+        if x > this.width || y > this.height || width > this.width - x || height > this.height - y : throw .range("Crop outside the image")
         let out = SELF.new(width, height, this.channels) !>
+        this.crop_into(x, y, width, height, out) !>
+        return out
+    }
+
+    /// Copies the `width` by `height` rectangle at (`x`, `y`) into `dst` without allocating.
+    ///
+    /// `dst` must match `width`, `height` and `channels`. Throws `range` otherwise or when
+    /// the rectangle leaves the image.
+    + fn crop_into(x: uint, y: uint, width: uint, height: uint, dst: Image) !ImageError {
+        if width == 0 || height == 0 : throw .range("Empty crop")
+        if x > this.width || y > this.height || width > this.width - x || height > this.height - y : throw .range("Crop outside the image")
+        if dst.width != width || dst.height != height || dst.channels != this.channels : throw .range("Destination image does not match crop dimensions")
         let bytes = width * this.channels.to(uint)
         let r: uint = 0
         while r < height {
             let src = this.pixels.view(this.offset(x, y + r), bytes)
-            mem.copy(src, out.row(r))
+            mem.copy(src, dst.row(r))
             r++
         }
-        return out
     }
 
     /// Returns the image mirrored left to right.
@@ -144,6 +169,30 @@ use valk.mem
         return out
     }
 
+    /// Mirrors the image left to right in place without allocating.
+    + fn flip_horizontal_in_place() {
+        let c = this.channels.to(uint)
+        let half = this.width / 2
+        let y: uint = 0
+        while y < this.height {
+            let row = this.row(y)
+            let x: uint = 0
+            while x < half {
+                let left = x * c
+                let right = (this.width - 1 - x) * c
+                let k: uint = 0
+                while k < c {
+                    let tmp = row[left + k]
+                    row[left + k] = row[right + k]
+                    row[right + k] = tmp
+                    k++
+                }
+                x++
+            }
+            y++
+        }
+    }
+
     /// Returns the image mirrored top to bottom.
     + fn flip_vertical() SELF {
         let out = SELF.new(this.width, this.height, this.channels) !!
@@ -153,6 +202,25 @@ use valk.mem
             y++
         }
         return out
+    }
+
+    /// Mirrors the image top to bottom in place without allocating.
+    + fn flip_vertical_in_place() {
+        let stride = this.stride
+        let half = this.height / 2
+        let y: uint = 0
+        while y < half {
+            let top = this.row(y)
+            let bottom = this.row(this.height - 1 - y)
+            let i: uint = 0
+            while i < stride {
+                let tmp = top[i]
+                top[i] = bottom[i]
+                bottom[i] = tmp
+                i++
+            }
+            y++
+        }
     }
 
     /// Returns the image turned a quarter turn clockwise.
@@ -171,7 +239,44 @@ use valk.mem
 
     /// Returns the image turned upside down.
     + fn rotate_180() SELF {
-        return this.flip_horizontal().flip_vertical()
+        let out = SELF.new(this.width, this.height, this.channels) !!
+        let c = this.channels.to(uint)
+        let total = this.width * this.height
+        let src = this.pixels
+        let dst = out.pixels
+        let i: uint = 0
+        while i < total {
+            let from = i * c
+            let to = (total - 1 - i) * c
+            let k: uint = 0
+            while k < c {
+                dst[to + k] = src[from + k]
+                k++
+            }
+            i++
+        }
+        return out
+    }
+
+    /// Turns the image upside down in place without allocating.
+    + fn rotate_180_in_place() {
+        let c = this.channels.to(uint)
+        let total = this.width * this.height
+        let half = total / 2
+        let pixels = this.pixels
+        let i: uint = 0
+        while i < half {
+            let a = i * c
+            let b = (total - 1 - i) * c
+            let k: uint = 0
+            while k < c {
+                let tmp = pixels[a + k]
+                pixels[a + k] = pixels[b + k]
+                pixels[b + k] = tmp
+                k++
+            }
+            i++
+        }
     }
 
     - fn rotate_into(out: Image, clockwise: bool) {
@@ -198,17 +303,7 @@ use valk.mem
     + fn to_gray() SELF {
         if this.channels == 1 : return this.clone()
         let out = SELF.new(this.width, this.height, 1) !!
-        let c = this.channels.to(uint)
-        let count = this.width * this.height
-        let i: uint = 0
-        while i < count {
-            let at = i * c
-            let r = this.pixels[at].to(uint)
-            let g = this.pixels[at + 1].to(uint)
-            let b = this.pixels[at + 2].to(uint)
-            out.pixels[i] = ((r * 299 + g * 587 + b * 114 + 500) / 1000).to(u8)
-            i++
-        }
+        this.convert_into(out) !!
         return out
     }
 
@@ -222,29 +317,233 @@ use valk.mem
         return this.convert(4)
     }
 
-    - fn convert(channels: u8) SELF {
-        if this.channels == channels : return this.clone()
-        let out = SELF.new(this.width, this.height, channels) !!
+    /// Converts the image's channels into `dst` (which must have the same width and height)
+    /// without allocating.
+    + fn convert_into(dst: Image) !ImageError {
+        if dst.width != this.width || dst.height != this.height : throw .range("Destination image dimensions do not match")
         let from_c = this.channels.to(uint)
-        let to_c = channels.to(uint)
+        let to_c = dst.channels.to(uint)
+        if from_c == to_c {
+            mem.copy(this.pixels, dst.pixels)
+            return
+        }
         let count = this.width * this.height
+        let src_p = this.pixels
+        let dst_p = dst.pixels
+        if to_c == 1 {
+            let i: uint = 0
+            while i < count {
+                let at = i * from_c
+                let r = src_p[at].to(uint)
+                let g = src_p[at + 1].to(uint)
+                let b = src_p[at + 2].to(uint)
+                dst_p[i] = ((r * 299 + g * 587 + b * 114 + 500) / 1000).to(u8)
+                i++
+            }
+            return
+        }
         let i: uint = 0
         while i < count {
             let src = i * from_c
-            let dst = i * to_c
+            let to = i * to_c
             if from_c == 1 {
-                out.pixels[dst] = this.pixels[src]
-                out.pixels[dst + 1] = this.pixels[src]
-                out.pixels[dst + 2] = this.pixels[src]
+                dst_p[to] = src_p[src]
+                dst_p[to + 1] = src_p[src]
+                dst_p[to + 2] = src_p[src]
             } else {
-                out.pixels[dst] = this.pixels[src]
-                out.pixels[dst + 1] = this.pixels[src + 1]
-                out.pixels[dst + 2] = this.pixels[src + 2]
+                dst_p[to] = src_p[src]
+                dst_p[to + 1] = src_p[src + 1]
+                dst_p[to + 2] = src_p[src + 2]
             }
-            if to_c == 4 : out.pixels[dst + 3] = from_c == 4 ? this.pixels[src + 3] : 255
+            if to_c == 4 : dst_p[to + 3] = from_c == 4 ? src_p[src + 3] : 255
+            i++
+        }
+    }
+
+    /// Composites a transparent image onto `background` and returns an opaque RGB image.
+    ///
+    /// For non-RGBA images this returns `to_rgb()`. Defaults to white (`{ 255, 255, 255 }`).
+    + fn flatten(background: local &[u8] ("\xff\xff\xff")) SELF {
+        if this.channels != 4 : return this.to_rgb()
+        let bg: [u8 x 4] = { 0... }
+        resolve_color(background, 3, bg)
+        let bg_r = bg[0].to(uint)
+        let bg_g = bg[1].to(uint)
+        let bg_b = bg[2].to(uint)
+        let out = SELF.new(this.width, this.height, 3) !!
+        let src = this.pixels
+        let dst = out.pixels
+        let count = this.width * this.height
+        let i: uint = 0
+        while i < count {
+            let s = i * 4
+            let d = i * 3
+            let a = src[s + 3].to(uint)
+            if a == 255 {
+                dst[d] = src[s]
+                dst[d + 1] = src[s + 1]
+                dst[d + 2] = src[s + 2]
+            } else if a == 0 {
+                dst[d] = bg[0]
+                dst[d + 1] = bg[1]
+                dst[d + 2] = bg[2]
+            } else {
+                let inv = 255 - a
+                dst[d] = ((src[s].to(uint) * a + bg_r * inv + 127) / 255).to(u8)
+                dst[d + 1] = ((src[s + 1].to(uint) * a + bg_g * inv + 127) / 255).to(u8)
+                dst[d + 2] = ((src[s + 2].to(uint) * a + bg_b * inv + 127) / 255).to(u8)
+            }
             i++
         }
         return out
+    }
+
+    /// Fills the entire image with `color` in place.
+    + fn fill(color: local &[u8]) {
+        this.fill_rect(0, 0, this.width, this.height, color)
+    }
+
+    /// Fills the rectangle `(x, y, width, height)` with `color` in place, clipping to the image.
+    + fn fill_rect(x: uint, y: uint, width: uint, height: uint, color: local &[u8]) {
+        if x >= this.width || y >= this.height || width == 0 || height == 0 : return
+        let max_w = this.width - x
+        let max_h = this.height - y
+        let w = width < max_w ? width : max_w
+        let h = height < max_h ? height : max_h
+        let px: [u8 x 4] = { 0... }
+        resolve_color(color, this.channels, px)
+        let c = this.channels.to(uint)
+        let pixels = this.pixels
+        let r: uint = 0
+        while r < h {
+            let base = this.offset(x, y + r)
+            let col: uint = 0
+            while col < w {
+                let at = base + col * c
+                let k: uint = 0
+                while k < c {
+                    pixels[at + k] = px[k]
+                    k++
+                }
+                col++
+            }
+            r++
+        }
+    }
+
+    /// Draws `src` onto this image at `(x, y)` in place, clipping to the image bounds.
+    ///
+    /// When `blend` is true (default) and `src` has an alpha channel, pixels are composited
+    /// using Porter-Duff source-over blending; otherwise source pixels overwrite the destination.
+    + fn blit(src: Image, x: int, y: int, blend: bool (true)) {
+        if x >= this.width.to(int) || y >= this.height.to(int) : return
+        let src_x0: uint = x < 0 ? (0 - x).to(uint) : 0
+        let src_y0: uint = y < 0 ? (0 - y).to(uint) : 0
+        if src_x0 >= src.width || src_y0 >= src.height : return
+        let dst_x0: uint = x > 0 ? x.to(uint) : 0
+        let dst_y0: uint = y > 0 ? y.to(uint) : 0
+        let avail_w = this.width - dst_x0
+        let avail_h = this.height - dst_y0
+        let rem_w = src.width - src_x0
+        let rem_h = src.height - src_y0
+        let w = rem_w < avail_w ? rem_w : avail_w
+        let h = rem_h < avail_h ? rem_h : avail_h
+        let sc = src.channels.to(uint)
+        let dc = this.channels.to(uint)
+        let sp = src.pixels
+        let dp = this.pixels
+        let row: uint = 0
+        while row < h {
+            let srow = src.offset(src_x0, src_y0 + row)
+            let drow = this.offset(dst_x0, dst_y0 + row)
+            let col: uint = 0
+            while col < w {
+                let si = srow + col * sc
+                let di = drow + col * dc
+                let sr = sp[si].to(uint)
+                let sg = sc == 1 ? sr : sp[si + 1].to(uint)
+                let sb = sc == 1 ? sr : sp[si + 2].to(uint)
+                let sa: uint = sc == 4 ? sp[si + 3].to(uint) : 255
+                if !blend || sa == 255 {
+                    if dc == 1 {
+                        dp[di] = sc == 1 ? sr.to(u8) : ((sr * 299 + sg * 587 + sb * 114 + 500) / 1000).to(u8)
+                    } else {
+                        dp[di] = sr.to(u8)
+                        dp[di + 1] = sg.to(u8)
+                        dp[di + 2] = sb.to(u8)
+                        if dc == 4 : dp[di + 3] = sa.to(u8)
+                    }
+                } else if sa > 0 {
+                    let inv = 255 - sa
+                    if dc == 1 {
+                        let sv = sc == 1 ? sr : (sr * 299 + sg * 587 + sb * 114 + 500) / 1000
+                        dp[di] = ((sv * sa + dp[di].to(uint) * inv + 127) / 255).to(u8)
+                    } else if dc == 3 {
+                        dp[di] = ((sr * sa + dp[di].to(uint) * inv + 127) / 255).to(u8)
+                        dp[di + 1] = ((sg * sa + dp[di + 1].to(uint) * inv + 127) / 255).to(u8)
+                        dp[di + 2] = ((sb * sa + dp[di + 2].to(uint) * inv + 127) / 255).to(u8)
+                    } else {
+                        let da = dp[di + 3].to(uint)
+                        let da_inv = da * inv
+                        let out_a_255 = sa * 255 + da_inv
+                        if out_a_255 == 0 {
+                            dp[di] = 0
+                            dp[di + 1] = 0
+                            dp[di + 2] = 0
+                            dp[di + 3] = 0
+                        } else {
+                            let half = out_a_255 / 2
+                            let sa_255 = sa * 255
+                            dp[di] = ((sr * sa_255 + dp[di].to(uint) * da_inv + half) / out_a_255).to(u8)
+                            dp[di + 1] = ((sg * sa_255 + dp[di + 1].to(uint) * da_inv + half) / out_a_255).to(u8)
+                            dp[di + 2] = ((sb * sa_255 + dp[di + 2].to(uint) * da_inv + half) / out_a_255).to(u8)
+                            dp[di + 3] = ((out_a_255 + 127) / 255).to(u8)
+                        }
+                    }
+                }
+                col++
+            }
+            row++
+        }
+    }
+
+    - fn convert(channels: u8) SELF {
+        if this.channels == channels : return this.clone()
+        let out = SELF.new(this.width, this.height, channels) !!
+        this.convert_into(out) !!
+        return out
+    }
+}
+
+fn resolve_color(color: local &[u8], channels: u8, out: local mut &[u8]) {
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    let a: u8 = 255
+    if color.length == 0 {
+        a = 0
+    } else if color.length == 1 {
+        r = color[0]
+        g = color[0]
+        b = color[0]
+    } else if color.length == 2 {
+        r = color[0]
+        g = color[0]
+        b = color[0]
+        a = color[1]
+    } else {
+        r = color[0]
+        g = color[1]
+        b = color[2]
+        if color.length >= 4 : a = color[3]
+    }
+    if channels == 1 {
+        out[0] = color.length >= 3 ? ((r.to(uint) * 299 + g.to(uint) * 587 + b.to(uint) * 114 + 500) / 1000).to(u8) : r
+    } else {
+        out[0] = r
+        out[1] = g
+        out[2] = b
+        out[3] = a
     }
 }
 

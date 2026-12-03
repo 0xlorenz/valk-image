@@ -161,3 +161,30 @@ test "GIF: what writing refuses" {
     let wide = image.Image.new(70000, 1, 1) !!
     wide.encode_gif() ! assert(E is .range)
 }
+
+test "GIF: 100%-transparent encoding and min_code_size=1 rejection" {
+    // Fully transparent RGBA image round-trips as transparent RGBA
+    let clear = image.Image.new(5, 4, 4) !!
+    let encoded = clear.encode_gif() !!
+    let back = image.decode_gif(encoded) !!
+    assert(back.width == 5 && back.height == 4 && back.channels == 4)
+    let i: uint = 3
+    while i < back.pixels.length {
+        assert(back.pixels[i] == 0)
+        i += 4
+    }
+
+    // Animated GIF with a fully transparent frame round-trips
+    let anim = image.Animation { frames: .{ frame(clear, 100), frame(clear.clone(), 100) }, loops: 0 }
+    let anim_back = image.decode_gif_animation(anim.encode_gif() !!) !!
+    assert(anim_back.frames.length == 2 && anim_back.frames.get(0) !!.image.channels == 4)
+
+    // min_code_size == 1 is invalid in GIF and must be rejected cleanly
+    let bad_mcs = "GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff" + "\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x01\x02\x00\x00\x00\x3b"
+    let failed = false
+    image.decode_gif(bad_mcs) ! {
+        assert(E is .invalid)
+        failed = true
+    }
+    assert(failed)
+}

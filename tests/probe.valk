@@ -1,0 +1,196 @@
+use image
+use valk.fs
+use valk.io
+use valk.mem
+
+// A Writer that only accepts `chunk` bytes per write call, testing short-write loops
+class ChunkWriter is io.Writer {
+    buf: ByteBuffer (ByteBuffer.new(256))
+    chunk: uint (7)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let take = data.length < this.chunk ? data.length : this.chunk
+        this.buf.write(data.view(0, take))
+        return take
+    }
+}
+
+test "Probe: detect_format and header-only probe across all formats" {
+    assert(image.detect_format(asset("photo.png")) == image.Format.png)
+    assert(image.detect_format(asset("photo-420.jpg")) == image.Format.jpeg)
+    assert(image.detect_format(asset("webp-ll-rgb.webp")) == image.Format.webp)
+    assert(image.detect_format(asset("gif-photo.gif")) == image.Format.gif)
+    assert(image.detect_format(asset("photo-24.bmp")) == image.Format.bmp)
+    assert(!isset(image.detect_format("not an image")))
+
+    // PNG: RGB, gray, RGBA, palette+tRNS, gray+tRNS
+    let p_rgb = image.probe(asset("photo.png")) !!
+    assert(p_rgb.format == image.Format.png && p_rgb.width == 37 && p_rgb.height == 29 && p_rgb.channels == 3 && !p_rgb.has_alpha && !p_rgb.animated)
+    let p_gray = image.probe(asset("photo-gray.png")) !!
+    assert(p_gray.channels == 1 && !p_gray.has_alpha)
+    let p_rgba = image.probe(asset("rgba-filters.png")) !!
+    assert(p_rgba.channels == 4 && p_rgba.has_alpha)
+    let p_pal = image.probe(asset("palette.png")) !!
+    assert(p_pal.channels == 4 && p_pal.has_alpha)
+    let p_gtrns = image.probe(asset("gray-trns.png")) !!
+    assert(p_gtrns.channels == 4 && p_gtrns.has_alpha)
+
+    // JPEG: color, gray, EXIF orientation, CMYK/YCCK
+    let j_rgb = image.probe(asset("photo-420.jpg")) !!
+    assert(j_rgb.format == image.Format.jpeg && j_rgb.width == 37 && j_rgb.height == 29 && j_rgb.channels == 3 && !j_rgb.has_alpha && j_rgb.orientation == 1)
+    let j_gray = image.probe(asset("photo-gray.jpg")) !!
+    assert(j_gray.channels == 1)
+    let j_rot = image.probe(asset("photo-orient-6.jpg")) !!
+    assert(j_rot.orientation == 6 && j_rot.width == 37 && j_rot.height == 29)
+    let j_cmyk = image.probe(asset("photo-cmyk.jpg")) !!
+    assert(j_cmyk.width == 16 && j_cmyk.height == 16 && j_cmyk.channels == 3)
+
+    // WebP: lossless RGB/RGBA, lossy RGB/RGBA, animated
+    let w_ll = image.probe(asset("webp-ll-rgba.webp")) !!
+    assert(w_ll.format == image.Format.webp && w_ll.channels == 4 && w_ll.has_alpha && !w_ll.animated)
+    let w_lossy = image.probe(asset("webp-lossy-rgb.webp")) !!
+    assert(w_lossy.width == 37 && w_lossy.height == 29 && w_lossy.channels == 3 && !w_lossy.has_alpha && !w_lossy.animated)
+    let w_alpha = image.probe(asset("webp-lossy-rgba.webp")) !!
+    assert(w_alpha.channels == 4 && w_alpha.has_alpha && !w_alpha.animated)
+    let w_anim = image.probe(asset("webp-anim.webp")) !!
+    assert(w_anim.width == 37 && w_anim.height == 29 && w_anim.animated)
+
+    // GIF: still, transparent, animated
+    let g_still = image.probe(asset("gif-photo.gif")) !!
+    assert(g_still.format == image.Format.gif && g_still.channels == 3 && !g_still.has_alpha && !g_still.animated)
+    let g_trans = image.probe(asset("gif-trans.gif")) !!
+    assert(g_trans.channels == 4 && g_trans.has_alpha && !g_trans.animated)
+    let g_anim = image.probe(asset("gif-anim.gif")) !!
+    assert(g_anim.animated)
+
+    // BMP: 24-bit and 32-bit V4 alpha
+    let b_24 = image.probe(asset("photo-24.bmp")) !!
+    assert(b_24.format == image.Format.bmp && b_24.width == 37 && b_24.height == 29 && b_24.channels == 3 && !b_24.has_alpha)
+    let b_32 = image.probe(asset("photo-32.bmp")) !!
+    assert(b_32.channels == 4 && b_32.has_alpha)
+}
+
+test "Probe: probe_file reads headers from disk and preserves fs error details" {
+    let dir = fs.exe_dir() !? "."
+    let png_path = fs.add(dir, "probe-test.png")
+    let gif_path = fs.add(dir, "probe-test.gif")
+    let webp_path = fs.add(dir, "probe-test.webp")
+    fs.write(png_path, asset("photo.png")) !!
+    fs.write(gif_path, asset("gif-anim.gif")) !!
+    fs.write(webp_path, asset("webp-anim.webp")) !!
+    defer {
+        fs.delete_file(png_path) ! {}
+        fs.delete_file(gif_path) ! {}
+        fs.delete_file(webp_path) ! {}
+    }
+
+    let p = image.probe_file(png_path) !!
+    assert(p.format == image.Format.png && p.width == 37 && p.height == 29)
+    let g = image.probe_file(gif_path) !!
+    assert(g.format == image.Format.gif && g.animated)
+    let w = image.probe_file(webp_path) !!
+    assert(w.format == image.Format.webp && w.animated && w.width == 37 && w.height == 29)
+
+    let failed = false
+    image.probe_file("/nonexistent/probe-missing.png") ! {
+        assert(E is .invalid && E.message.contains("open"))
+        failed = true
+    }
+    assert(failed)
+}
+
+test "DecodeOptions: max_width, max_height, max_pixels, max_frames, and auto_orient" {
+    let small_w = image.DecodeOptions { max_width: 20 }
+    let small_h = image.DecodeOptions { max_height: 20 }
+    let small_px = image.DecodeOptions { max_pixels: 500 }
+
+    let files = Array[String]{ "photo.png", "photo-420.jpg", "webp-lossy-rgb.webp", "webp-ll-rgb.webp", "gif-photo.gif", "photo-24.bmp" }
+    each files as name {
+        let data = asset(name)
+        let fw = false
+        image.decode_with(data, small_w) ! {
+            assert(E is .too_large)
+            fw = true
+        }
+        assert(fw)
+        let fh = false
+        image.decode_with(data, small_h) ! {
+            assert(E is .too_large)
+            fh = true
+        }
+        assert(fh)
+        let fp = false
+        image.decode_with(data, small_px) ! {
+            assert(E is .too_large)
+            fp = true
+        }
+        assert(fp)
+    }
+
+    // max_frames on GIF and WebP animations
+    let gif_limit = false
+    image.decode_gif_animation_with(asset("gif-anim.gif"), image.DecodeOptions { max_frames: 2 }) ! {
+        assert(E is .too_large)
+        gif_limit = true
+    }
+    assert(gif_limit)
+
+    let webp_limit = false
+    image.decode_webp_animation_with(asset("webp-anim.webp"), image.DecodeOptions { max_frames: 1 }) ! {
+        assert(E is .too_large)
+        webp_limit = true
+    }
+    assert(webp_limit)
+
+    // auto_orient: false keeps stored JPEG dimensions (37x29 instead of rotated 29x37)
+    let rot_data = asset("photo-orient-6.jpg")
+    let raw_rot = image.decode_jpeg_with(rot_data, image.DecodeOptions { auto_orient: false }) !!
+    assert(raw_rot.width == 37 && raw_rot.height == 29)
+    let auto_rot = image.decode_jpeg_with(rot_data, image.DecodeOptions { auto_orient: true }) !!
+    assert(auto_rot.width == 29 && auto_rot.height == 37)
+    // Oriented height is 37 > max_height 32, so auto_orient: true rejects it
+    let orient_limit = false
+    image.decode_jpeg_with(rot_data, image.DecodeOptions { max_height: 32, auto_orient: true }) ! {
+        assert(E is .too_large)
+        orient_limit = true
+    }
+    assert(orient_limit)
+}
+
+test "Writers: write_to and encode_*_into handle short writes accurately" {
+    let img = image.decode_png(asset("photo.png")) !!
+    let formats = Array[image.Format]{ image.Format.png, image.Format.jpeg, image.Format.webp, image.Format.gif, image.Format.bmp }
+    each formats as fmt {
+        let cw = ChunkWriter { chunk: 13 }
+        let written = img.write_to(cw, fmt) !!
+        assert(written == cw.buf.length && written > 0)
+        let back = image.decode(cw.buf) !!
+        assert(back.width == img.width && back.height == img.height)
+    }
+
+    // Lossless WebP *_into
+    let llw = ChunkWriter { chunk: 11 }
+    let ll_n = img.encode_webp_lossless_into(llw) !!
+    assert(ll_n == llw.buf.length)
+    assert(mem.equals((image.decode_webp(llw.buf) !!).pixels, img.pixels))
+
+    // Animated GIF and WebP *_into
+    let anim = image.Animation {
+        frames: .{ image.Frame { image: img, delay_ms: 80 }, image.Frame { image: img.flip_horizontal(), delay_ms: 120 } }
+        loops: 2
+    }
+    let gw = ChunkWriter { chunk: 17 }
+    let gn = anim.encode_gif_into(gw) !!
+    assert(gn == gw.buf.length)
+    assert((image.decode_gif_animation(gw.buf) !!).frames.length == 2)
+
+    let ww = ChunkWriter { chunk: 19 }
+    let wn = anim.encode_webp_into(ww, 80) !!
+    assert(wn == ww.buf.length)
+    assert((image.decode_webp_animation(ww.buf) !!).frames.length == 2)
+
+    let wlw = ChunkWriter { chunk: 23 }
+    let wln = anim.encode_webp_lossless_into(wlw) !!
+    assert(wln == wlw.buf.length)
+    assert((image.decode_webp_animation(wlw.buf) !!).frames.length == 2)
+}

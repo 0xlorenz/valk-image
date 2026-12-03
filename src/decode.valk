@@ -1,15 +1,90 @@
 use valk.fs
+use valk.io
+
+/// A supported image file format.
++ enum Format {
+    png
+    jpeg
+    webp
+    gif
+    bmp
+}
+
+/// Header metadata returned by `probe` and `probe_file` without decoding pixels.
++ class ImageInfo {
+    /// The detected image format.
+    + format: Format
+    /// Image width in pixels as stored in the file header.
+    ///
+    /// For a JPEG with `orientation` 5..8, auto-oriented decoding swaps width and height.
+    + width: uint
+    /// Image height in pixels as stored in the file header.
+    + height: uint
+    /// Number of channels the decoder produces: 1 (gray), 3 (RGB) or 4 (RGBA).
+    + channels: u8
+    /// Whether the image has an alpha channel or transparency.
+    + has_alpha: bool (false)
+    /// EXIF orientation tag (1..8) for JPEG; 1 for other formats or when absent.
+    + orientation: uint (1)
+    /// Whether the file is an animated GIF or animated WebP.
+    + animated: bool (false)
+}
+
+/// Limits and behaviour options for `decode_with`, `decode_*_with`, and `read_with`.
+///
+/// Any zero limit means no extra bound beyond `MAX_PIXELS`.
++ class DecodeOptions {
+    /// Maximum total pixels allowed (`width * height`, and total across frames for animations).
+    /// Values of 0 or above `MAX_PIXELS` are capped at `MAX_PIXELS`.
+    + max_pixels: uint (MAX_PIXELS)
+    /// Maximum allowed image width in pixels; 0 means unlimited within `max_pixels`.
+    + max_width: uint (0)
+    /// Maximum allowed image height in pixels; 0 means unlimited within `max_pixels`.
+    + max_height: uint (0)
+    /// Maximum allowed animation frames; 0 means unlimited within `max_pixels`.
+    + max_frames: uint (0)
+    /// Whether JPEG decoding rotates/flips the image according to its EXIF orientation tag.
+    + auto_orient: bool (true)
+}
+
+fn effective_max_pixels(opts: DecodeOptions) uint {
+    if opts.max_pixels == 0 || opts.max_pixels > MAX_PIXELS : return MAX_PIXELS
+    return opts.max_pixels
+}
+
+fn check_decode_limits(width: uint, height: uint, opts: DecodeOptions) !ImageError {
+    if opts.max_width > 0 && width > opts.max_width : throw .too_large("Image width exceeds max_width")
+    if opts.max_height > 0 && height > opts.max_height : throw .too_large("Image height exceeds max_height")
+    let limit = effective_max_pixels(opts)
+    if width > limit || height > limit || width * height > limit : throw .too_large("The image exceeds MAX_PIXELS")
+}
+
+/// Detects the image format from the leading bytes of `data`, or returns `null` if unknown.
++ fn detect_format(data: local &[u8]) ?Format {
+    if is_png(data) : return Format.png
+    if is_jpeg(data) : return Format.jpeg
+    if is_webp(data) : return Format.webp
+    if is_gif(data) : return Format.gif
+    if is_bmp(data) : return Format.bmp
+    return null
+}
 
 /// Decodes an image, recognizing the format from its first bytes: PNG, JPEG, WebP, GIF
-/// or BMP. A GIF gives its first frame.
+/// or BMP. An animated GIF or WebP gives its first frame.
 ///
 /// Anything else throws `invalid`.
 + fn decode(data: local &[u8]) Image !ImageError {
-    if is_png(data) : return decode_png(data) !>
-    if is_jpeg(data) : return decode_jpeg(data) !>
-    if is_webp(data) : return decode_webp(data) !>
-    if is_gif(data) : return decode_gif(data) !>
-    if is_bmp(data) : return decode_bmp(data) !>
+    return decode_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes an image like `decode`, enforcing `options` (such as stricter dimension/pixel
+/// bounds or disabling JPEG EXIF auto-orientation).
++ fn decode_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    if is_png(data) : return decode_png_with(data, options) !>
+    if is_jpeg(data) : return decode_jpeg_with(data, options) !>
+    if is_webp(data) : return decode_webp_with(data, options) !>
+    if is_gif(data) : return decode_gif_with(data, options) !>
+    if is_bmp(data) : return decode_bmp_with(data, options) !>
     throw .invalid("Unknown image format")
 }
 
@@ -17,22 +92,113 @@ use valk.fs
 ///
 /// Throws `invalid` when the file cannot be read, with the reason in `message`.
 + fn read(path: String) Image !ImageError {
-    let data = fs.read(path) ! throw .invalid("Cannot read " + path)
-    return decode(data) !>
+    return read_with(path, DecodeOptions{}) !>
+}
+
+/// Reads and decodes the image file at `path`, enforcing `options`.
+///
+/// Throws `invalid` when the file cannot be read, with the reason in `message`.
++ fn read_with(path: String, options: DecodeOptions) Image !ImageError {
+    let data = fs.read(path) ! throw .invalid("Cannot read " + path + ": " + E.to_string())
+    return decode_with(data, options) !>
 }
 
 extend Image {
+    /// Encodes the image as `format` (with each encoder's defaults; WebP is lossy) and
+    /// streams the bytes directly to `out`, returning the bytes written.
+    + fn write_to(out: io.Writer, format: Format) uint !ImageError {
+        if format == Format.png : return this.encode_png_into(out) ! throw .invalid("Write failed: " + E.to_string())
+        if format == Format.jpeg {
+            if this.width > 65535 || this.height > 65535 : throw .range("JPEG images are limited to 65535 pixels per side")
+            return this.encode_jpeg_into(out) ! throw .invalid("Write failed: " + E.to_string())
+        }
+        if format == Format.webp : return this.encode_webp_into(out) !>
+        if format == Format.gif : return this.encode_gif_into(out) !>
+        return this.encode_bmp_into(out) ! throw .invalid("Write failed: " + E.to_string())
+    }
+
     /// Encodes the image by the extension of `path` (`.png`, `.jpg`/`.jpeg`, `.webp`, `.gif`
     /// or `.bmp`) and writes it there, with each encoder's defaults; WebP is lossy.
     + fn write(path: String) !ImageError {
         let ext = fs.extension(path).lower()
-        let data = ""
-        if ext == "png" : data = this.encode_png()
-        else if ext == "jpg" || ext == "jpeg" : data = this.encode_jpeg()
-        else if ext == "webp" : data = this.encode_webp() !>
-        else if ext == "gif" : data = this.encode_gif() !>
-        else if ext == "bmp" : data = this.encode_bmp()
+        let format: Format = Format.png
+        if ext == "png" : format = Format.png
+        else if ext == "jpg" || ext == "jpeg" : format = Format.jpeg
+        else if ext == "webp" : format = Format.webp
+        else if ext == "gif" : format = Format.gif
+        else if ext == "bmp" : format = Format.bmp
         else : throw .unsupported("Writing ." + ext + " files")
-        fs.write(path, data) ! throw .invalid("Cannot write " + path)
+        let stream = fs.stream(path, fs.OpenOptions { create: true, write: fs.WriteMode.truncate }) ! throw .invalid("Cannot write " + path + ": " + E.to_string())
+        defer stream.close() ! {}
+        this.write_to(stream, format) ! {
+            if E is .invalid : throw .invalid("Cannot write " + path + ": " + E.message)
+            throw E
+        }
+    }
+}
+
+// Writes every byte of `data` to `out`, retrying short writes.
+fn write_all(out: io.Writer, data: local &[u8]) uint !io.IoError {
+    let written: uint = 0
+    while written < data.length {
+        let n = out.write(data.view(written, data.length - written)) !>
+        if n == 0 : throw .write
+        written += n
+    }
+    return written
+}
+
+// Small buffered adapter over an `io.Writer` so encoders can emit bytes/integers
+// without allocating a full-file buffer or making one syscall per byte.
+class StreamBuf {
+    out: io.Writer
+    buf: ByteBuffer
+    limit: uint
+    written: uint (0)
+
+    static fn new(out: io.Writer, capacity: uint (4096)) SELF {
+        return SELF { out: out, buf: ByteBuffer.new(capacity), limit: capacity }
+    }
+
+    fn write(data: local &[u8]) !io.IoError {
+        if this.buf.length + data.length >= this.limit {
+            this.flush() !>
+            if data.length >= this.limit {
+                this.written += write_all(this.out, data) !>
+                return
+            }
+        }
+        this.buf.write(data)
+    }
+
+    fn write_byte(b: u8) !io.IoError {
+        if this.buf.length >= this.limit : this.flush() !>
+        this.buf.write_byte(b)
+    }
+
+    fn write_u16_le(v: u16) !io.IoError {
+        if this.buf.length + 2 > this.limit : this.flush() !>
+        this.buf.write_u16_le(v)
+    }
+
+    fn write_u16_be(v: u16) !io.IoError {
+        if this.buf.length + 2 > this.limit : this.flush() !>
+        this.buf.write_u16_be(v)
+    }
+
+    fn write_u32_le(v: u32) !io.IoError {
+        if this.buf.length + 4 > this.limit : this.flush() !>
+        this.buf.write_u32_le(v)
+    }
+
+    fn write_u32_be(v: u32) !io.IoError {
+        if this.buf.length + 4 > this.limit : this.flush() !>
+        this.buf.write_u32_be(v)
+    }
+
+    fn flush() !io.IoError {
+        if this.buf.length == 0 : return
+        this.written += write_all(this.out, this.buf) !>
+        this.buf.clear()
     }
 }

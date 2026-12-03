@@ -1,4 +1,5 @@
 use image
+use valk.compress
 use valk.mem
 
 test "PNG: RGBA with every row filter decodes to the expected pixels" {
@@ -107,4 +108,88 @@ test "PNG: encoding round-trips every channel count" {
         assert(back.width == 5 && back.height == 4 && back.channels == c)
         assert(mem.equals(back.pixels, img.pixels))
     }
+    // Level 0 (unfiltered) and adaptive filtering (level 6) both round-trip exactly
+    let photo = image.decode_png(asset("photo.png")) !!
+    let raw_png = photo.encode_png(0)
+    let adaptive_png = photo.encode_png(6)
+    assert(adaptive_png.bytes < raw_png.bytes)
+    assert(mem.equals((image.decode_png(raw_png) !!).pixels, photo.pixels))
+    assert(mem.equals((image.decode_png(adaptive_png) !!).pixels, photo.pixels))
+
+    // Large PNG that spans multiple 64 KiB IDAT chunks round-trips cleanly
+    let large = image.Image.new(256, 256, 3) !!
+    let seed: u32 = 99
+    each large.pixels as _, i {
+        seed = seed * 1103515245 + 12345
+        large.pixels[i] = (seed >> 16).to(u8)
+    }
+    let big_png = large.encode_png(1)
+    assert(mem.equals((image.decode_png(big_png) !!).pixels, large.pixels))
+}
+
+fn make_png_chunk(type: String, body: local &[u8]) String {
+    let buf = ByteBuffer.new(body.length + 12)
+    buf.write_u32_be(body.length.to(u32))
+    buf.write(type)
+    buf.write(body)
+    buf.write_u32_be(compress.crc32(body, compress.crc32(type)))
+    return buf.into_string()
+}
+
+test "PNG: RGB tRNS transparency and strict header/PLTE validation" {
+    // 2x1 8-bit RGB PNG with a 6-byte tRNS key matching pixel (0,0) = (10, 20, 30)
+    let ihdr = ByteBuffer.new(13)
+    ihdr.write_u32_be(2)
+    ihdr.write_u32_be(1)
+    ihdr.write_byte(8)
+    ihdr.write_byte(2) // RGB
+    ihdr.write_byte(0)
+    ihdr.write_byte(0)
+    ihdr.write_byte(0)
+    let trns = "\x00\x0a\x00\x14\x00\x1e" // R=10, G=20, B=30
+    let idat = compress.zlib("\x00\x0a\x14\x1e\x28\x32\x3c")
+    let png = ByteBuffer.new(128)
+    png.write("\x89PNG\r\n\x1a\n")
+    png.write(make_png_chunk("IHDR", ihdr))
+    png.write(make_png_chunk("tRNS", trns))
+    png.write(make_png_chunk("IDAT", idat))
+    png.write(make_png_chunk("IEND", ""))
+    let img = image.decode_png(png) !!
+    assert(img.channels == 4 && img.get(0, 0, 3) == 0 && img.get(1, 0, 3) == 255)
+    assert(img.get(1, 0, 0) == 40 && img.get(1, 0, 1) == 50 && img.get(1, 0, 2) == 60)
+
+    // Zero width must throw invalid (not too_large)
+    let z_ihdr = ByteBuffer.new(13)
+    z_ihdr.write_u32_be(0)
+    z_ihdr.write_u32_be(1)
+    z_ihdr.write_byte(8)
+    z_ihdr.write_byte(2)
+    z_ihdr.write_byte(0)
+    z_ihdr.write_byte(0)
+    z_ihdr.write_byte(0)
+    let z_png = "\x89PNG\r\n\x1a\n" + make_png_chunk("IHDR", z_ihdr) + make_png_chunk("IEND", "")
+    let z_failed = false
+    image.decode_png(z_png) ! {
+        assert(E is .invalid)
+        z_failed = true
+    }
+    assert(z_failed)
+
+    // Duplicate IHDR must be rejected
+    let dup_png = "\x89PNG\r\n\x1a\n" + make_png_chunk("IHDR", ihdr) + make_png_chunk("IHDR", ihdr) + make_png_chunk("IDAT", idat) + make_png_chunk("IEND", "")
+    let dup_failed = false
+    image.decode_png(dup_png) ! {
+        assert(E is .invalid && E.message.contains("Duplicate IHDR"))
+        dup_failed = true
+    }
+    assert(dup_failed)
+
+    // Non-multiple-of-3 PLTE length must be rejected
+    let bad_plte = "\x89PNG\r\n\x1a\n" + make_png_chunk("IHDR", ihdr) + make_png_chunk("PLTE", "\x01\x02\x03\x04") + make_png_chunk("IDAT", idat) + make_png_chunk("IEND", "")
+    let plte_failed = false
+    image.decode_png(bad_plte) ! {
+        assert(E is .invalid && E.message.contains("PLTE"))
+        plte_failed = true
+    }
+    assert(plte_failed)
 }

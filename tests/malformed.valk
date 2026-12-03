@@ -233,3 +233,30 @@ test "Malformed: a lossless WebP naming entropy group 65535" {
     assert(img.width == 4 && img.height == 4 && img.channels == 3)
     assert(img.get(3, 3, 0) == 0x40 && img.get(3, 3, 1) == 0x80 && img.get(3, 3, 2) == 0x20)
 }
+
+test "Malformed: VP8 huge header with truncated partition fails before frame allocation" {
+    // 8000x8000 keyframe claiming a 200-byte first partition in a 20-byte chunk:
+    // must fail immediately on partition validation without allocating 100+ MB
+    let vp8 = ByteBuffer.new(20)
+    // frame tag: keyframe=0, version=0, show=1, first_partition_size=200
+    let tag: uint = (1 << 4) | (200 << 5)
+    vp8.write_byte(tag.to(u8))
+    vp8.write_byte((tag >> 8).to(u8))
+    vp8.write_byte((tag >> 16).to(u8))
+    vp8.write("\x9d\x01\x2a")
+    vp8.write_u16_le(8000)
+    vp8.write_u16_le(8000)
+    vp8.write("0123456789")
+    let file = ByteBuffer.new(40)
+    file.write("RIFF")
+    file.write_u32_le((12 + vp8.length).to(u32))
+    file.write("WEBPVP8 ")
+    file.write_u32_le(vp8.length.to(u32))
+    file.write(vp8)
+    let failed = false
+    image.decode_webp(file) ! {
+        assert(E is .invalid && E.message.contains("Truncated"))
+        failed = true
+    }
+    assert(failed)
+}

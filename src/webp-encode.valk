@@ -1,3 +1,4 @@
+use valk.io
 use valk.math
 
 // ---------------------------------------------------------------------------------------
@@ -27,36 +28,136 @@ extend Image {
     ///
     /// Throws `range` when a side exceeds 16384 pixels, the format's limit.
     + fn encode_webp_lossless() String !ImageError {
-        check_webp_size(this.width, this.height) !>
-        let argb = [uint]{ 0 x this.width * this.height }
-        let c = this.channels.to(uint)
-        let pixels = this.pixels
-        let has_alpha = false
-        each argb as _, i {
-            let p = i * c
-            if c == 1 {
-                let v = pixels[p].to(uint)
-                argb[i] = 0xff000000 | (v << 16) | (v << 8) | v
-                continue
-            }
-            let alpha: uint = c == 4 ? pixels[p + 3].to(uint) : 255
-            if alpha != 255 : has_alpha = true
-            argb[i] = (alpha << 24) | (pixels[p].to(uint) << 16) | (pixels[p + 1].to(uint) << 8) | pixels[p + 2].to(uint)
-        }
-        let bits = LlWriter { out: ByteBuffer.new(this.pixels.length / 2 + 64) }
-        bits.write(VP8L_SIGNATURE, 8)
-        bits.write(this.width - 1, 14)
-        bits.write(this.height - 1, 14)
-        bits.write(has_alpha ? 1 : 0, 1)
-        bits.write(0, 3)
-        bits.out.write(lossless_stream(argb, this.width, this.height))
-        return webp_file("VP8L", bits.out)
+        let out = ByteBuffer.new(this.pixels.length / 2 + 64)
+        this.encode_webp_lossless_into(out) !>
+        return out.into_string()
     }
+
+    /// Writes the image as a lossless WebP to `out` and returns the bytes written; see
+    /// `encode_webp_lossless`.
+    + fn encode_webp_lossless_into(out: io.Writer) uint !ImageError {
+        let body = encode_vp8l_body(this) !>
+        return write_webp_file_to(out, "VP8L", body) ! throw .invalid("Write failed: " + E.to_string())
+    }
+}
+
+extend Animation {
+    /// Encodes the animation as an animated lossless WebP.
+    ///
+    /// Every frame must have the same dimensions (at most 16384 pixels per side).
+    /// Throws `range` for an animation without frames, mismatched frame sizes, or a side
+    /// over 16384 pixels.
+    + fn encode_webp_lossless() String !ImageError {
+        let first = this.frames.get(0) ! throw .range("An animation needs a frame")
+        let out = ByteBuffer.new(first.image.pixels.length / 2 + 128)
+        this.encode_webp_lossless_into(out) !>
+        return out.into_string()
+    }
+
+    /// Writes the animation as an animated lossless WebP to `out` and returns the bytes
+    /// written; see `encode_webp_lossless`.
+    + fn encode_webp_lossless_into(out: io.Writer) uint !ImageError {
+        let first = this.frames.get(0) ! throw .range("An animation needs a frame")
+        let width = first.image.width
+        let height = first.image.height
+        check_webp_size(width, height) !>
+        let has_alpha = false
+        let anmf_chunks = Array[ByteBuffer]{}
+        let frames_bytes: uint = 0
+        each this.frames as frame, i {
+            let img = frame.image
+            if img.width != width || img.height != height : throw .range("Frame " + i + " is " + img.width + "x" + img.height + ", the first is " + width + "x" + height)
+            if !has_alpha && img_has_alpha(img) : has_alpha = true
+            let vp8l = encode_vp8l_body(img) !>
+            let anmf = ByteBuffer.new(16 + 8 + vp8l.length + 1)
+            write_anmf_header(anmf, width, height, frame.delay_ms)
+            write_chunk(anmf, "VP8L", vp8l)
+            frames_bytes += 8 + anmf.length + (anmf.length & 1)
+            anmf_chunks.append(anmf)
+        }
+        return write_webp_anim_to(out, width, height, this.loops, has_alpha, anmf_chunks, frames_bytes) ! throw .invalid("Write failed: " + E.to_string())
+    }
+}
+
+fn img_has_alpha(img: Image) bool {
+    if img.channels != 4 : return false
+    let pixels = img.pixels
+    let i: uint = 3
+    while i < pixels.length {
+        if pixels[i] != 255 : return true
+        i += 4
+    }
+    return false
+}
+
+fn write_anmf_header(out: ByteBuffer, width: uint, height: uint, delay_ms: uint) {
+    // x/2 = 0, y/2 = 0
+    out.write_little_endian(0, 3)
+    out.write_little_endian(0, 3)
+    out.write_little_endian(width - 1, 3)
+    out.write_little_endian(height - 1, 3)
+    let dur = delay_ms > 0xffffff ? 0xffffff : delay_ms
+    out.write_little_endian(dur, 3)
+    // flags: bit 1 = do not blend (overwrite canvas), bit 0 = do not dispose
+    out.write_byte(0x02)
+}
+
+fn write_webp_anim_to(out: io.Writer, width: uint, height: uint, loops: uint, has_alpha: bool, anmf_chunks: Array[ByteBuffer], frames_bytes: uint) uint !io.IoError {
+    // RIFF payload: "WEBP"(4) + VP8X(18) + ANIM(14) + all ANMF chunks
+    let riff_size: uint = 4 + 18 + 14 + frames_bytes
+    let hdr = ByteBuffer.new(12 + 18 + 14)
+    hdr.write("RIFF")
+    hdr.write_u32_le(riff_size.to(u32))
+    hdr.write("WEBP")
+    let vp8x = ByteBuffer.new(10)
+    vp8x.write_byte((0x02 | (has_alpha ? 0x10 : 0)).to(u8))
+    vp8x.write_byte(0)
+    vp8x.write_byte(0)
+    vp8x.write_byte(0)
+    vp8x.write_little_endian(width - 1, 3)
+    vp8x.write_little_endian(height - 1, 3)
+    write_chunk(hdr, "VP8X", vp8x)
+    let anim = ByteBuffer.new(6)
+    anim.write_u32_le(0) // transparent background
+    anim.write_u16_le((loops > 65535 ? 65535 : loops).to(u16))
+    write_chunk(hdr, "ANIM", anim)
+    let written = write_all(out, hdr) !>
+    each anmf_chunks as chunk {
+        written += write_chunk_to(out, "ANMF", chunk) !>
+    }
+    return written
+}
+
+fn encode_vp8l_body(img: Image) ByteBuffer !ImageError {
+    check_webp_size(img.width, img.height) !>
+    let argb = [u32]{ 0 x img.width * img.height }
+    let c = img.channels.to(uint)
+    let pixels = img.pixels
+    let has_alpha = false
+    each argb as _, i {
+        let p = i * c
+        if c == 1 {
+            let v = pixels[p].to(uint)
+            argb[i] = (0xff000000 | (v << 16) | (v << 8) | v).to(u32)
+            continue
+        }
+        let alpha: uint = c == 4 ? pixels[p + 3].to(uint) : 255
+        if alpha != 255 : has_alpha = true
+        argb[i] = ((alpha << 24) | (pixels[p].to(uint) << 16) | (pixels[p + 1].to(uint) << 8) | pixels[p + 2].to(uint)).to(u32)
+    }
+    let bits = LlWriter { out: ByteBuffer.new(img.pixels.length / 2 + 64) }
+    bits.write(VP8L_SIGNATURE, 8)
+    bits.write(img.width - 1, 14)
+    bits.write(img.height - 1, 14)
+    bits.write(has_alpha ? 1 : 0, 1)
+    bits.write(0, 3)
+    bits.out.write(lossless_stream(argb, img.width, img.height))
+    return bits.out
 }
 
 // The transforms and pixels of a lossless image, without the header: coded with a palette, or
 // with predictors, whichever is smaller. Changes `argb`.
-fn lossless_stream(argb: local mut &[uint], width: uint, height: uint) ByteBuffer {
+fn lossless_stream(argb: local mut &[u32], width: uint, height: uint) ByteBuffer {
     let palette = LlPalette.find(argb)
     let best: ?ByteBuffer = null
     if isset(palette) {
@@ -80,14 +181,29 @@ fn check_webp_size(width: uint, height: uint) !ImageError {
     if width > 16384 || height > 16384 : throw .range("WebP images are limited to 16384 pixels per side")
 }
 
-// A RIFF WebP file holding one chunk
-fn webp_file(fourcc: String, data: local &[u8]) String {
-    let out = ByteBuffer.new(data.length + 21)
-    out.write("RIFF")
-    out.write_u32_le((12 + data.length + (data.length & 1)).to(u32))
-    out.write("WEBP")
-    write_chunk(out, fourcc, data)
-    return out.into_string()
+// Writes a RIFF WebP file holding one chunk directly to `out`
+fn write_webp_file_to(out: io.Writer, fourcc: String, data: local &[u8]) uint !io.IoError {
+    let hdr = ByteBuffer.new(20)
+    hdr.write("RIFF")
+    hdr.write_u32_le((12 + data.length + (data.length & 1)).to(u32))
+    hdr.write("WEBP")
+    hdr.write(fourcc)
+    hdr.write_u32_le(data.length.to(u32))
+    let written = write_all(out, hdr) !>
+    if data.length > 0 : written += write_all(out, data) !>
+    if (data.length & 1) == 1 : written += write_all(out, "\x00") !>
+    return written
+}
+
+// Writes one RIFF chunk (padded to an even size) directly to `out`
+fn write_chunk_to(out: io.Writer, fourcc: String, data: local &[u8]) uint !io.IoError {
+    let hdr = ByteBuffer.new(8)
+    hdr.write(fourcc)
+    hdr.write_u32_le(data.length.to(u32))
+    let written = write_all(out, hdr) !>
+    if data.length > 0 : written += write_all(out, data) !>
+    if (data.length & 1) == 1 : written += write_all(out, "\x00") !>
+    return written
 }
 
 // A RIFF chunk, padded to an even size
@@ -121,13 +237,13 @@ class LlWriter {
 }
 
 // The palette, then the image as packed palette indexes
-fn write_indexed(bits: LlWriter, argb: local &[uint], width: uint, height: uint, palette: LlPalette) {
+fn write_indexed(bits: LlWriter, argb: local &[u32], width: uint, height: uint, palette: LlPalette) {
     let colors = palette.count
     bits.write(1, 1)
     bits.write(TRANSFORM_COLOR_INDEXING, 2)
     bits.write(colors - 1, 8)
     // Each entry as its difference from the one before
-    let deltas = [uint]{ 0 x colors }
+    let deltas = [u32]{ 0 x colors }
     let i: uint = 0
     while i < colors {
         deltas[i] = i == 0 ? palette.colors[0] : sub_channels(palette.colors[i], palette.colors[i - 1])
@@ -138,14 +254,15 @@ fn write_indexed(bits: LlWriter, argb: local &[uint], width: uint, height: uint,
     let width_bits: uint = colors <= 2 ? 3 : (colors <= 4 ? 2 : (colors <= 16 ? 1 : 0))
     let index_bits: uint = 8 >> width_bits
     let packed_width = (width + (1 << width_bits) - 1) >> width_bits
-    let packed = [uint]{ 0xff000000 x packed_width * height }
+    let packed = [u32]{ 0xff000000 x packed_width * height }
     let y: uint = 0
     while y < height {
         let x: uint = 0
         while x < width {
             let index = palette.index_of(argb[y * width + x])
             let shift = 8 + (x & ((1 << width_bits) - 1)) * index_bits
-            packed[y * packed_width + (x >> width_bits)] = packed[y * packed_width + (x >> width_bits)] | (index << shift)
+            let idx = y * packed_width + (x >> width_bits)
+            packed[idx] = (packed[idx].to(uint) | (index << shift)).to(u32)
             x++
         }
         y++
@@ -155,12 +272,12 @@ fn write_indexed(bits: LlWriter, argb: local &[uint], width: uint, height: uint,
 }
 
 // Subtract-green, predictor and color transforms, then the residuals; changes `argb`
-fn write_predicted(bits: LlWriter, argb: local mut &[uint], width: uint, height: uint) {
+fn write_predicted(bits: LlWriter, argb: local mut &[u32], width: uint, height: uint) {
     bits.write(1, 1)
     bits.write(TRANSFORM_SUBTRACT_GREEN, 2)
     each argb as pixel, i {
-        let green = (pixel >> 8) & 0xff
-        argb[i] = sub_channels(pixel, (green << 16) | green)
+        let green = (pixel.to(uint) >> 8) & 0xff
+        argb[i] = sub_channels(pixel, ((green << 16) | green).to(u32))
     }
     bits.write(1, 1)
     bits.write(TRANSFORM_PREDICTOR, 2)
@@ -186,42 +303,46 @@ fn write_predicted(bits: LlWriter, argb: local mut &[uint], width: uint, height:
 
 // The colours of an image that has at most 256
 class LlPalette {
-    colors: mut &[uint] ([uint]{ 0 x 256 })
+    colors: mut &[u32] ([u32]{ 0 x 256 })
     count: uint (0)
     // An open-addressed table from colour + 1 to its index
     keys: mut &[uint] ([uint]{ 0 x 1024 })
     slots: mut &[u8] ([u8]{ 0 x 1024 })
 
-    static fn find(pixels: local &[uint]) ?SELF {
+    static fn find(pixels: local &[u32]) ?SELF {
         let palette = SELF {}
         let last: uint = 1 << 40
         each pixels as argb {
-            if argb == last : continue
-            last = argb
+            let v = argb.to(uint)
+            if v == last : continue
+            last = v
             let slot = palette.slot(argb)
             if palette.keys[slot] != 0 : continue
             if palette.count == 256 : return null
-            palette.keys[slot] = argb + 1
+            palette.keys[slot] = v + 1
             palette.slots[slot] = palette.count.to(u8)
             palette.colors[palette.count++] = argb
         }
         return palette
     }
-    fn slot(argb: uint) uint {
-        let slot = ((argb * 2654435761) & 0xffffffff) >> 22
-        while this.keys[slot] != 0 && this.keys[slot] != argb + 1 : slot = (slot + 1) & 1023
+    fn slot(argb: u32) uint {
+        let v = argb.to(uint)
+        let slot = ((v * 2654435761) & 0xffffffff) >> 22
+        while this.keys[slot] != 0 && this.keys[slot] != v + 1 : slot = (slot + 1) & 1023
         return slot
     }
-    fn index_of(argb: uint) uint {
+    fn index_of(argb: u32) uint {
         return this.slots[this.slot(argb)].to(uint)
     }
 }
 
 // `a - b` per channel
-fn sub_channels(a: uint, b: uint) uint {
-    let alpha_green = (0x100ff00ff + (a & 0xff00ff00) - (b & 0xff00ff00)) & 0xff00ff00
-    let red_blue = (0xff00ff00 + (a & 0x00ff00ff) - (b & 0x00ff00ff)) & 0x00ff00ff
-    return alpha_green | red_blue
+fn sub_channels(a: u32, b: u32) u32 $inline {
+    let au = a.to(uint)
+    let bu = b.to(uint)
+    let alpha_green = (0x100ff00ff + (au & 0xff00ff00) - (bu & 0xff00ff00)) & 0xff00ff00
+    let red_blue = (0xff00ff00 + (au & 0x00ff00ff) - (bu & 0x00ff00ff)) & 0x00ff00ff
+    return (alpha_green | red_blue).to(u32)
 }
 
 // Roughly the bits of a residual: under a code for small differences to start with, then under
@@ -246,9 +367,10 @@ class BlockCost {
         return cost
     }
     // Prices each value as the pixels' own histogram would, per channel
-    fn learn(pixels: local &[uint]) {
+    fn learn(pixels: local &[u32]) {
         let counts = [uint]{ 0 x 1024 }
-        each pixels as argb {
+        each pixels as p {
+            let argb = p.to(uint)
             counts[argb & 0xff]++
             counts[256 + ((argb >> 8) & 0xff)]++
             counts[512 + ((argb >> 16) & 0xff)]++
@@ -257,7 +379,8 @@ class BlockCost {
         let total = (pixels.length + 256).to(f64)
         each counts as count, i : this.table[i] = math.log2(total / (count + 1).to(f64))
     }
-    fn add(argb: uint) {
+    fn add(p: u32) {
+        let argb = p.to(uint)
         this.sum += this.table[argb & 0xff] + this.table[256 + ((argb >> 8) & 0xff)] + this.table[512 + ((argb >> 16) & 0xff)] + this.table[768 + (argb >> 24)]
     }
     // The cost of what was added, which then starts over
@@ -269,11 +392,11 @@ class BlockCost {
 }
 
 // Per block, the predictor whose residuals take the fewest bits, as the green of a pixel
-fn choose_predictors(argb: local &[uint], width: uint, height: uint, cost: BlockCost) mut &[uint] {
+fn choose_predictors(argb: local &[u32], width: uint, height: uint, cost: BlockCost) mut &[u32] {
     let size: uint = 1 << PREDICTOR_BITS
     let blocks_per_row = (width + size - 1) >> PREDICTOR_BITS
     let block_rows = (height + size - 1) >> PREDICTOR_BITS
-    let modes = [uint]{ 0 x blocks_per_row * block_rows }
+    let modes = [u32]{ 0 x blocks_per_row * block_rows }
     let by: uint = 0
     while by < block_rows {
         let bx: uint = 0
@@ -304,7 +427,7 @@ fn choose_predictors(argb: local &[uint], width: uint, height: uint, cost: Block
                 }
                 mode++
             }
-            modes[by * blocks_per_row + bx] = 0xff000000 | (best << 8)
+            modes[by * blocks_per_row + bx] = (0xff000000 | (best << 8)).to(u32)
             bx++
         }
         by++
@@ -313,9 +436,9 @@ fn choose_predictors(argb: local &[uint], width: uint, height: uint, cost: Block
 }
 
 // Every pixel minus its prediction, as the decoder predicts it
-fn predict_residuals(argb: local &[uint], modes: local &[uint], width: uint, height: uint) mut &[uint] {
+fn predict_residuals(argb: local &[u32], modes: local &[u32], width: uint, height: uint) mut &[u32] {
     let blocks_per_row = (width + (1 << PREDICTOR_BITS) - 1) >> PREDICTOR_BITS
-    let out = [uint]{ 0 x width * height }
+    let out = [u32]{ 0 x width * height }
     out[0] = sub_channels(argb[0], 0xff000000)
     let x: uint = 1
     while x < width {
@@ -328,7 +451,7 @@ fn predict_residuals(argb: local &[uint], modes: local &[uint], width: uint, hei
         out[row] = sub_channels(argb[row], argb[row - width])
         x = 1
         while x < width {
-            let mode = (modes[(y >> PREDICTOR_BITS) * blocks_per_row + (x >> PREDICTOR_BITS)] >> 8) & 0xf
+            let mode = (modes[(y >> PREDICTOR_BITS) * blocks_per_row + (x >> PREDICTOR_BITS)].to(uint) >> 8) & 0xf
             out[row + x] = sub_channels(argb[row + x], predict(mode, argb, row + x, width))
             x++
         }
@@ -338,17 +461,17 @@ fn predict_residuals(argb: local &[uint], modes: local &[uint], width: uint, hei
 }
 
 // A signed channel
-fn signed(argb: uint, shift: uint) int {
-    return ((argb >> shift) & 0xff).to(u8).to(i8).to(int)
+fn signed(argb: u32, shift: uint) int $inline {
+    return ((argb.to(uint) >> shift) & 0xff).to(u8).to(i8).to(int)
 }
 
 // Per block, the multipliers that best predict red from green and blue from green and red, by
 // least squares, as a pixel: green to red in blue, green to blue in green, red to blue in red
-fn choose_multipliers(residuals: local &[uint], width: uint, height: uint, cost: BlockCost) mut &[uint] {
+fn choose_multipliers(residuals: local &[u32], width: uint, height: uint, cost: BlockCost) mut &[u32] {
     let size: uint = 1 << COLOR_BITS
     let blocks_per_row = (width + size - 1) >> COLOR_BITS
     let block_rows = (height + size - 1) >> COLOR_BITS
-    let out = [uint]{ 0 x blocks_per_row * block_rows }
+    let out = [u32]{ 0 x blocks_per_row * block_rows }
     let by: uint = 0
     while by < block_rows {
         let bx: uint = 0
@@ -394,7 +517,7 @@ fn choose_multipliers(residuals: local &[uint], width: uint, height: uint, cost:
             let blue_part = (clamp_multiplier(red_to_blue) << 16) | (clamp_multiplier(green_to_blue) << 8)
             if multiplier_cost(residuals, width, x0, y0, x1, y1, blue_part, cost) >= multiplier_cost(residuals, width, x0, y0, x1, y1, 0, cost) : blue_part = 0
             let element = red_part | blue_part
-            out[by * blocks_per_row + bx] = 0xff000000 | element
+            out[by * blocks_per_row + bx] = (0xff000000 | element).to(u32)
             bx++
         }
         by++
@@ -403,12 +526,12 @@ fn choose_multipliers(residuals: local &[uint], width: uint, height: uint, cost:
 }
 
 // The bits of a block's red and blue after the multipliers
-fn multiplier_cost(residuals: local &[uint], width: uint, x0: uint, y0: uint, x1: uint, y1: uint, element: uint, cost: BlockCost) f64 {
+fn multiplier_cost(residuals: local &[u32], width: uint, x0: uint, y0: uint, x1: uint, y1: uint, element: uint, cost: BlockCost) f64 {
     let y = y0
     while y < y1 {
         let x = x0
         while x < x1 {
-            cost.add(transform_color(residuals[y * width + x], element) & 0x00ff00ff)
+            cost.add((transform_color(residuals[y * width + x], element).to(uint) & 0x00ff00ff).to(u32))
             x++
         }
         y++
@@ -422,23 +545,24 @@ fn clamp_multiplier(value: int) uint {
 }
 
 // Takes from red and blue what the multipliers predict, as the decoder adds it back
-fn transform_color(argb: uint, element: uint) uint {
-    if element & 0xffffff == 0 : return argb
+fn transform_color(p: u32, element: uint) u32 {
+    if element & 0xffffff == 0 : return p
+    let argb = p.to(uint)
     let green = (argb >> 8) & 0xff
     let red = (argb >> 16) & 0xff
     let new_red = (red.to(int) - color_delta(element & 0xff, green)) & 0xff
     let new_blue = ((argb & 0xff).to(int) - color_delta((element >> 8) & 0xff, green) - color_delta((element >> 16) & 0xff, red)) & 0xff
-    return (argb & 0xff00ff00) | (new_red.to(uint) << 16) | new_blue.to(uint)
+    return ((argb & 0xff00ff00) | (new_red.to(uint) << 16) | new_blue.to(uint)).to(u32)
 }
 
 // Applies each block's multipliers
-fn apply_multipliers(residuals: local mut &[uint], multipliers: local &[uint], width: uint, height: uint) {
+fn apply_multipliers(residuals: local mut &[u32], multipliers: local &[u32], width: uint, height: uint) {
     let blocks_per_row = (width + (1 << COLOR_BITS) - 1) >> COLOR_BITS
     let y: uint = 0
     while y < height {
         let x: uint = 0
         while x < width {
-            let element = multipliers[(y >> COLOR_BITS) * blocks_per_row + (x >> COLOR_BITS)]
+            let element = multipliers[(y >> COLOR_BITS) * blocks_per_row + (x >> COLOR_BITS)].to(uint)
             residuals[y * width + x] = transform_color(residuals[y * width + x], element)
             x++
         }
@@ -450,7 +574,7 @@ fn apply_multipliers(residuals: local mut &[uint], multipliers: local &[uint], w
 // Entropy-coded images
 
 // The pixels as literals and copies, the codes for them, then the coded pixels
-fn write_pixels(bits: LlWriter, pixels: local &[uint], width: uint, height: uint, is_main: bool) {
+fn write_pixels(bits: LlWriter, pixels: local &[u32], width: uint, height: uint, is_main: bool) {
     let refs = find_copies(pixels, width)
     let cache_bits = is_main ? choose_cache_bits(pixels, refs) : 0
     if cache_bits > 0 {
@@ -511,7 +635,7 @@ fn prefix_extra_bits(prefix: uint) uint {
 
 // The pixels as a list of literal pixels and copies of earlier ones, found greedily through
 // hash chains on pairs of pixels
-fn find_copies(pixels: local &[uint], width: uint) Array[uint] {
+fn find_copies(pixels: local &[u32], width: uint) Array[uint] {
     let n = pixels.length
     let refs = Array[uint]{}
     let heads = [u32]{ 0 x 1 << HASH_BITS }
@@ -559,25 +683,25 @@ fn find_copies(pixels: local &[uint], width: uint) Array[uint] {
             }
             continue
         }
-        refs.append(pixels[i])
+        refs.append(pixels[i].to(uint))
         if i + 1 < n : insert_pair(pixels, i, heads, chain)
         i++
     }
     return refs
 }
 
-fn pair_hash(pixels: local &[uint], i: uint) uint {
-    let key = ((pixels[i] * 0x1e35a7bd) & 0xffffffff) ^ pixels[i + 1]
+fn pair_hash(pixels: local &[u32], i: uint) uint {
+    let key = ((pixels[i].to(uint) * 0x1e35a7bd) & 0xffffffff) ^ pixels[i + 1].to(uint)
     return ((key * 2654435761) & 0xffffffff) >> (32 - HASH_BITS)
 }
 
-fn insert_pair(pixels: local &[uint], i: uint, heads: local mut &[u32], chain: local mut &[u32]) {
+fn insert_pair(pixels: local &[u32], i: uint, heads: local mut &[u32], chain: local mut &[u32]) {
     let hash = pair_hash(pixels, i)
     chain[i] = heads[hash]
     heads[hash] = (i + 1).to(u32)
 }
 
-fn copy_length(pixels: local &[uint], from: uint, at: uint, most: uint) uint {
+fn copy_length(pixels: local &[u32], from: uint, at: uint, most: uint) uint {
     let length: uint = 0
     while length < most && pixels[from + length] == pixels[at + length] : length++
     return length
@@ -621,8 +745,8 @@ class LlHistograms {
 
     // Counts the symbols of `refs` with a color cache of `cache_bits`; with `resolve`, the
     // literals the cache holds become cache hits in `refs`
-    fn count(pixels: local &[uint], refs: Array[uint], cache_bits: uint, resolve: bool) {
-        let cache = [uint]{ 0 x (1 << cache_bits) }
+    fn count(pixels: local &[u32], refs: Array[uint], cache_bits: uint, resolve: bool) {
+        let cache = [u32]{ 0 x (1 << cache_bits) }
         let pos: uint = 0
         each refs as ref, index {
             if ref >= REF_COPY {
@@ -640,7 +764,7 @@ class LlHistograms {
                 pos += length
                 continue
             }
-            let argb = ref
+            let argb = ref.to(u32)
             pos++
             if cache_bits > 0 {
                 let key = cache_hash(argb, cache_bits)
@@ -651,10 +775,10 @@ class LlHistograms {
                 }
                 cache[key] = argb
             }
-            this.green[(argb >> 8) & 0xff]++
-            this.red[(argb >> 16) & 0xff]++
-            this.blue[argb & 0xff]++
-            this.alpha[argb >> 24]++
+            this.green[(ref >> 8) & 0xff]++
+            this.red[(ref >> 16) & 0xff]++
+            this.blue[ref & 0xff]++
+            this.alpha[ref >> 24]++
         }
     }
 
@@ -680,7 +804,7 @@ fn entropy(counts: local &[uint]) f64 {
 }
 
 // The color cache size, in bits, with the fewest estimated bits for the literals
-fn choose_cache_bits(pixels: local &[uint], refs: Array[uint]) uint {
+fn choose_cache_bits(pixels: local &[u32], refs: Array[uint]) uint {
     let best: uint = 0
     let best_cost: f64 = 0
     let bits: uint = 0
@@ -932,4 +1056,3 @@ fn sift_down(keys: local mut &[uint], start: uint, end: uint) {
         root = child
     }
 }
-

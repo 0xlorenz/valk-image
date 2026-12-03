@@ -1,8 +1,8 @@
 use valk.mem
 
-// WebP: the RIFF container with its simple (VP8 / VP8L) and extended (VP8X) layouts,
-// and the lossless VP8L bitstream: LZ77 back references and a color cache under
-// canonical Huffman codes, undone by up to four reversible transforms.
+// WebP: the RIFF container with its simple (VP8 / VP8L) and extended (VP8X, ALPH, ANIM,
+// ANMF) layouts, and the lossless VP8L bitstream: LZ77 back references and a color cache
+// under canonical Huffman codes, undone by up to four reversible transforms.
 
 /// Whether `data` starts like a WebP file.
 + fn is_webp(data: local &[u8]) bool {
@@ -12,37 +12,163 @@ use valk.mem
 /// Decodes a WebP image.
 ///
 /// Lossless files decode exactly; lossy files (VP8) are decoded with their optional
-/// alpha plane. The image has 4 channels when the file declares an alpha channel,
-/// 3 otherwise. Animated files throw `unsupported`; malformed files throw `invalid`.
+/// alpha plane; animated files give their first frame. The image has 4 channels when the
+/// file declares an alpha channel, 3 otherwise. Malformed files throw `invalid`.
 + fn decode_webp(data: local &[u8]) Image !ImageError {
+    return decode_webp_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes a WebP image like `decode_webp`, enforcing `options`.
++ fn decode_webp_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    let anim = read_webp(data, true, options) !>
+    let first = anim.frames.get(0) ! throw .invalid("WebP without image data")
+    return first.image
+}
+
+/// Decodes every frame of an animated WebP, each composed onto the canvas with its delay
+/// and loop count. A still WebP is returned as a one-frame animation.
+///
+/// Frames are RGBA when any frame has transparency or the container declares alpha, RGB
+/// otherwise.
++ fn decode_webp_animation(data: local &[u8]) Animation !ImageError {
+    return decode_webp_animation_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes every frame of a WebP animation like `decode_webp_animation`, enforcing `options`
+/// (including `max_frames` and `max_pixels`).
++ fn decode_webp_animation_with(data: local &[u8], options: DecodeOptions) Animation !ImageError {
+    return read_webp(data, false, options) !>
+}
+
+fn read_webp(data: local &[u8], first_only: bool, options: DecodeOptions) Animation !ImageError {
     if !is_webp(data) : throw .invalid("Not a WebP file")
     let riff_size = read_u32_le(data, 4).to(uint)
     let end = riff_size + 8 < data.length ? riff_size + 8 : data.length
     let pos: uint = 12
-    let alpha_chunk: ?String = null
+    let alpha_start: uint = 0
+    let alpha_len: uint = 0
+    let has_alpha_chunk = false
     let has_alpha_flag = false
+    let is_animated = false
+    let canvas_w: uint = 0
+    let canvas_h: uint = 0
+    let loops: uint = 0
+    let has_anim_chunk = false
+    let frames = Array[Frame]{}
+    let canvas = [u8]{ 0 x 0 }
+    let total_pixels: uint = 0
+    let max_pixels = effective_max_pixels(options)
+
     while pos + 8 <= end {
         let fourcc = data.view(pos, 4)
         let size = read_u32_le(data, pos + 4).to(uint)
         if pos + 8 + size > end : throw .invalid("Truncated WebP chunk")
-        let body = data.view(pos + 8, size)
+        let body_start = pos + 8
+        let body = data.view(body_start, size)
         if mem.equals(fourcc, "VP8L") {
-            return decode_vp8l(body) !>
+            let img = decode_vp8l(body, options) !>
+            return Animation { frames: .{ Frame { image: img, delay_ms: 0 } }, loops: 1 }
         } else if mem.equals(fourcc, "VP8 ") {
-            return decode_vp8(body, alpha_chunk, has_alpha_flag) !>
+            let alpha_slice = has_alpha_chunk ? data.view(alpha_start, alpha_len) : data.view(0, 0)
+            let img = decode_vp8(body, alpha_slice, has_alpha_flag && has_alpha_chunk, options) !>
+            return Animation { frames: .{ Frame { image: img, delay_ms: 0 } }, loops: 1 }
         } else if mem.equals(fourcc, "VP8X") {
             if size < 10 : throw .invalid("Bad VP8X chunk")
-            if (body[0] & 0x02) != 0 : throw .unsupported("Animated WebP")
+            is_animated = (body[0] & 0x02) != 0
             has_alpha_flag = (body[0] & 0x10) != 0
+            canvas_w = read_u24_le(body, 4) + 1
+            canvas_h = read_u24_le(body, 7) + 1
+            if is_animated : check_decode_limits(canvas_w, canvas_h, options) !>
         } else if mem.equals(fourcc, "ALPH") {
-            alpha_chunk = body.to_string()
-        } else if mem.equals(fourcc, "ANIM") || mem.equals(fourcc, "ANMF") {
-            throw .unsupported("Animated WebP")
+            alpha_start = body_start
+            alpha_len = size
+            has_alpha_chunk = true
+        } else if mem.equals(fourcc, "ANIM") {
+            if size < 6 : throw .invalid("Bad ANIM chunk")
+            loops = body[4].to(uint) | (body[5].to(uint) << 8)
+            has_anim_chunk = true
+            is_animated = true
+        } else if mem.equals(fourcc, "ANMF") {
+            if !is_animated || canvas_w == 0 || canvas_h == 0 : throw .invalid("ANMF chunk without VP8X canvas")
+            if !first_only && options.max_frames > 0 && frames.length >= options.max_frames {
+                throw .too_large("The WebP animation exceeds max_frames")
+            }
+            if size < 16 : throw .invalid("Truncated ANMF chunk")
+            let fx = read_u24_le(body, 0) * 2
+            let fy = read_u24_le(body, 3) * 2
+            let fw = read_u24_le(body, 6) + 1
+            let fh = read_u24_le(body, 9) + 1
+            let duration = read_u24_le(body, 12)
+            let flags = body[15]
+            let dispose = (flags & 0x01) != 0
+            let no_blend = (flags & 0x02) != 0
+            if fx > canvas_w || fy > canvas_h || fw > canvas_w - fx || fh > canvas_h - fy {
+                throw .invalid("ANMF frame lies outside the canvas")
+            }
+            let frame_pixels = fw * fh
+            let canvas_pixels = canvas_w * canvas_h
+            total_pixels += frame_pixels > canvas_pixels ? frame_pixels : canvas_pixels
+            if total_pixels > max_pixels : throw .too_large("The frames of the WebP hold more than MAX_PIXELS pixels")
+            let frame_img = decode_anmf_payload(body.view(16, size - 16), options) !>
+            if frame_img.width != fw || frame_img.height != fh : throw .invalid("ANMF frame dimensions do not match its header")
+            if canvas.length == 0 : canvas = [u8]{ 0 x canvas_w * canvas_h * 4 }
+            let canvas_img = Image.from_pixels(canvas_w, canvas_h, 4, canvas) !>
+            canvas_img.blit(frame_img, fx.to(int), fy.to(int), !no_blend)
+            let snap = Image.from_pixels(canvas_w, canvas_h, 4, copy_bytes(canvas)) !>
+            frames.append(Frame { image: snap, delay_ms: duration })
+            if first_only : break
+            if dispose : canvas_img.fill_rect(fx, fy, fw, fh, .{ 0, 0, 0, 0 })
         }
         // ICCP, EXIF, XMP and unknown chunks are skipped; chunks are padded to even sizes
         pos += 8 + size + (size % 2)
     }
+
+    if is_animated && frames.length > 0 {
+        let opaque = true
+        each frames as frame {
+            let pixels = frame.image.pixels
+            let i: uint = 3
+            while i < pixels.length {
+                if pixels[i] != 255 {
+                    opaque = false
+                    break
+                }
+                i += 4
+            }
+            if !opaque : break
+        }
+        if opaque && !has_alpha_flag {
+            each frames as frame : frame.image = frame.image.to_rgb()
+        }
+        return Animation { frames: frames, loops: has_anim_chunk ? loops : 0 }
+    }
     throw .invalid("WebP without image data")
+}
+
+// Decodes the sub-chunks inside one ANMF frame payload (VP8L, or optional ALPH + VP8 )
+fn decode_anmf_payload(payload: local &[u8], options: DecodeOptions) Image !ImageError {
+    let pos: uint = 0
+    let alpha_start: uint = 0
+    let alpha_len: uint = 0
+    let has_alpha = false
+    while pos + 8 <= payload.length {
+        let fourcc = payload.view(pos, 4)
+        let size = read_u32_le(payload, pos + 4).to(uint)
+        if pos + 8 + size > payload.length : throw .invalid("Truncated ANMF sub-chunk")
+        let body = payload.view(pos + 8, size)
+        if mem.equals(fourcc, "VP8L") {
+            return decode_vp8l(body, options) !>
+        } else if mem.equals(fourcc, "VP8 ") {
+            let alpha_slice = has_alpha ? payload.view(alpha_start, alpha_len) : payload.view(0, 0)
+            return decode_vp8(body, alpha_slice, has_alpha, options) !>
+        } else if mem.equals(fourcc, "ALPH") {
+            alpha_start = pos + 8
+            alpha_len = size
+            has_alpha = true
+        }
+        pos += 8 + size + (size % 2)
+    }
+    throw .invalid("ANMF frame without image data")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -176,8 +302,8 @@ class LlGroup {
 class LlTransform {
     type: uint
     size_bits: uint (0)
-    // PREDICTOR and COLOR: one pixel per block; COLOR_INDEXING: the palette
-    data: mut &[uint] ([uint]{ 0 x 0 })
+    // PREDICTOR and COLOR: one ARGB pixel per block; COLOR_INDEXING: the palette
+    data: mut &[u32] ([u32]{ 0 x 0 })
     // COLOR_INDEXING: pixels per byte is 1 << width_bits
     width_bits: uint (0)
 }
@@ -188,7 +314,6 @@ value TRANSFORM_SUBTRACT_GREEN (2)
 value TRANSFORM_COLOR_INDEXING (3)
 
 class LlDecoder {
-    data: mut &[u8]
     pos: uint (0)
     acc: uint (0)
     acc_bits: uint (0)
@@ -196,11 +321,11 @@ class LlDecoder {
     padding: uint (0)
 
     // Least significant bit first
-    fn fill() {
+    fn fill(data: local &[u8]) {
         while this.acc_bits <= 56 {
             let byte: uint = 0
-            if this.pos < this.data.length {
-                byte = this.data[this.pos].to(uint)
+            if this.pos < data.length {
+                byte = data[this.pos].to(uint)
                 this.pos++
             } else {
                 this.padding += 8
@@ -210,18 +335,18 @@ class LlDecoder {
         }
     }
 
-    fn read_bits(count: uint) uint {
+    fn read_bits(data: local &[u8], count: uint) uint {
         if count == 0 : return 0
-        if this.acc_bits < count : this.fill()
+        if this.acc_bits < count : this.fill(data)
         let value = this.acc & ((1 << count) - 1)
         this.acc = this.acc >> count
         this.acc_bits -= count
         return value
     }
 
-    fn read_symbol(code: LlCode) uint !ImageError {
+    fn read_symbol(data: local &[u8], code: LlCode) uint !ImageError {
         if code.single >= 0 : return code.single.to(uint)
-        if this.acc_bits < 16 : this.fill()
+        if this.acc_bits < 16 : this.fill(data)
         let entry = code.fast[this.acc & 255].to(uint)
         if entry != 0 {
             let len = entry >> 16
@@ -235,7 +360,7 @@ class LlDecoder {
         let index: uint = 0
         let len: uint = 1
         while len <= 15 {
-            value = value | this.read_bits(1)
+            value = value | this.read_bits(data, 1)
             let count = code.counts[len]
             if value < first + count : return code.symbols[index + value - first].to(uint)
             index += count
@@ -246,17 +371,17 @@ class LlDecoder {
         throw .invalid("Bad Huffman code")
     }
 
-    fn read_code(alphabet_size: uint) LlCode !ImageError {
+    fn read_code(data: local &[u8], alphabet_size: uint) LlCode !ImageError {
         let lengths = [u8]{ 0 x alphabet_size }
-        if this.read_bits(1) == 1 {
+        if this.read_bits(data, 1) == 1 {
             // One or two symbols spelled out
-            let count = this.read_bits(1) + 1
-            let first_bits: uint = this.read_bits(1) == 1 ? 8 : 1
-            let first = this.read_bits(first_bits)
+            let count = this.read_bits(data, 1) + 1
+            let first_bits: uint = this.read_bits(data, 1) == 1 ? 8 : 1
+            let first = this.read_bits(data, first_bits)
             if first >= alphabet_size : throw .invalid("Huffman symbol outside the alphabet")
             lengths[first] = 1
             if count == 2 {
-                let second = this.read_bits(8)
+                let second = this.read_bits(data, 8)
                 if second >= alphabet_size : throw .invalid("Huffman symbol outside the alphabet")
                 lengths[second] = 1
             }
@@ -264,17 +389,17 @@ class LlDecoder {
         }
         // Code lengths are themselves Huffman coded
         let length_lengths = [u8]{ 0 x 19 }
-        let count = this.read_bits(4) + 4
+        let count = this.read_bits(data, 4) + 4
         let i: uint = 0
         while i < count {
-            length_lengths[code_length_order[i].to(uint)] = this.read_bits(3).to(u8)
+            length_lengths[code_length_order[i].to(uint)] = this.read_bits(data, 3).to(u8)
             i++
         }
         let length_code = LlCode.build(length_lengths) !>
         let max_symbol = alphabet_size
-        if this.read_bits(1) == 1 {
-            let length_bits = 2 + 2 * this.read_bits(3)
-            max_symbol = 2 + this.read_bits(length_bits)
+        if this.read_bits(data, 1) == 1 {
+            let length_bits = 2 + 2 * this.read_bits(data, 3)
+            max_symbol = 2 + this.read_bits(data, length_bits)
             if max_symbol > alphabet_size : throw .invalid("Bad Huffman code length count")
         }
         let symbol: uint = 0
@@ -282,7 +407,7 @@ class LlDecoder {
         while symbol < alphabet_size {
             if max_symbol == 0 : break
             max_symbol--
-            let code_length = this.read_symbol(length_code) !>
+            let code_length = this.read_symbol(data, length_code) !>
             if code_length < 16 {
                 lengths[symbol] = code_length.to(u8)
                 symbol++
@@ -291,7 +416,7 @@ class LlDecoder {
                 let repeat_value: u8 = code_length == 16 ? previous : 0
                 let extra: uint = code_length == 16 ? 2 : (code_length == 17 ? 3 : 7)
                 let base: uint = code_length == 18 ? 11 : 3
-                let repeat = base + this.read_bits(extra)
+                let repeat = base + this.read_bits(data, extra)
                 if symbol + repeat > alphabet_size : throw .invalid("Huffman code lengths overflow the alphabet")
                 let r: uint = 0
                 while r < repeat {
@@ -303,65 +428,65 @@ class LlDecoder {
         return LlCode.build(lengths) !>
     }
 
-    fn read_group(cache_bits: uint) LlGroup !ImageError {
+    fn read_group(data: local &[u8], cache_bits: uint) LlGroup !ImageError {
         let cache_size: uint = cache_bits > 0 ? (1 << cache_bits) : 0
         return LlGroup {
-            green: this.read_code(GREEN_LITERALS + LENGTH_CODES + cache_size) !>
-            red: this.read_code(256) !>
-            blue: this.read_code(256) !>
-            alpha: this.read_code(256) !>
-            distance: this.read_code(DISTANCE_CODES) !>
+            green: this.read_code(data, GREEN_LITERALS + LENGTH_CODES + cache_size) !>
+            red: this.read_code(data, 256) !>
+            blue: this.read_code(data, 256) !>
+            alpha: this.read_code(data, 256) !>
+            distance: this.read_code(data, DISTANCE_CODES) !>
         }
     }
 
-    // An entropy-coded image of ARGB pixels: the main picture (with transforms and
+    // An entropy-coded image of 32-bit ARGB pixels: the main picture (with transforms and
     // meta codes already read by the caller) or one of the small helper images
-    fn read_pixels(width: uint, height: uint, is_main: bool) mut &[uint] !ImageError {
+    fn read_pixels(data: local &[u8], width: uint, height: uint, is_main: bool) mut &[u32] !ImageError {
         let cache_bits: uint = 0
-        if this.read_bits(1) == 1 {
-            cache_bits = this.read_bits(4)
+        if this.read_bits(data, 1) == 1 {
+            cache_bits = this.read_bits(data, 4)
             if cache_bits < 1 || cache_bits > 11 : throw .invalid("Bad color cache size")
         }
         // The main image may pick its entropy group per block from a meta image
-        let meta: ?mut &[uint] = null
+        let meta: ?mut &[u32] = null
         let meta_bits: uint = 0
         let meta_width: uint = 0
         let groups = Array[LlGroup]{}
-        if is_main && this.read_bits(1) == 1 {
-            meta_bits = this.read_bits(3) + 2
+        if is_main && this.read_bits(data, 1) == 1 {
+            meta_bits = this.read_bits(data, 3) + 2
             meta_width = (width + (1 << meta_bits) - 1) >> meta_bits
             let meta_height = (height + (1 << meta_bits) - 1) >> meta_bits
-            let image = this.read_pixels(meta_width, meta_height, false) !>
+            let image = this.read_pixels(data, meta_width, meta_height, false) !>
             let largest: uint = 0
             let i: uint = 0
             while i < image.length {
-                let group = (image[i] >> 8) & 0xffff
-                image[i] = group
+                let group = ((image[i].to(uint)) >> 8) & 0xffff
+                image[i] = group.to(u32)
                 if group > largest : largest = group
                 i++
             }
             // Every group up to the largest is in the data, but only the used ones are kept:
             // a few bits per group must not cost a full set of tables each
             let slots = [uint]{ 0 x largest + 1 }
-            each image as group : slots[group] = 1
+            each image as group : slots[group.to(uint)] = 1
             let g: uint = 0
             while g <= largest {
-                let group = this.read_group(cache_bits) !>
+                let group = this.read_group(data, cache_bits) !>
                 if slots[g] != 0 {
                     slots[g] = groups.length
                     groups.append(group)
                 }
                 g++
             }
-            each image as group, at : image[at] = slots[group]
+            each image as group, at : image[at] = slots[group.to(uint)].to(u32)
             meta = image
         } else {
-            groups.append(this.read_group(cache_bits) !>)
+            groups.append(this.read_group(data, cache_bits) !>)
         }
 
-        let cache = [uint]{ 0 x (cache_bits > 0 ? (1 << cache_bits) : 1) }
+        let cache = [u32]{ 0 x (cache_bits > 0 ? (1 << cache_bits) : 1) }
         let total = width * height
-        let pixels = [uint]{ 0 x total }
+        let pixels = [u32]{ 0 x total }
         let group = groups[0]
         let pos: uint = 0
         while pos < total {
@@ -369,21 +494,21 @@ class LlDecoder {
             if isset(meta) {
                 let x = pos % width
                 let y = pos / width
-                group = groups[meta[(y >> meta_bits) * meta_width + (x >> meta_bits)]]
+                group = groups[meta[(y >> meta_bits) * meta_width + (x >> meta_bits)].to(uint)]
             }
-            let code = this.read_symbol(group.green) !>
+            let code = this.read_symbol(data, group.green) !>
             if code < GREEN_LITERALS {
-                let red = this.read_symbol(group.red) !>
-                let blue = this.read_symbol(group.blue) !>
-                let alpha = this.read_symbol(group.alpha) !>
-                let argb = (alpha << 24) | (red << 16) | (code << 8) | blue
+                let red = this.read_symbol(data, group.red) !>
+                let blue = this.read_symbol(data, group.blue) !>
+                let alpha = this.read_symbol(data, group.alpha) !>
+                let argb = ((alpha << 24) | (red << 16) | (code << 8) | blue).to(u32)
                 pixels[pos] = argb
                 if cache_bits > 0 : cache[cache_hash(argb, cache_bits)] = argb
                 pos++
             } else if code < GREEN_LITERALS + LENGTH_CODES {
-                let length = this.read_prefixed(code - GREEN_LITERALS)
-                let distance_symbol = this.read_symbol(group.distance) !>
-                let distance_code = this.read_prefixed(distance_symbol)
+                let length = this.read_prefixed(data, code - GREEN_LITERALS)
+                let distance_symbol = this.read_symbol(data, group.distance) !>
+                let distance_code = this.read_prefixed(data, distance_symbol)
                 let distance = plane_distance(distance_code, width)
                 if distance > pos || pos + length > total : throw .invalid("Back reference outside the image")
                 let i: uint = 0
@@ -408,60 +533,31 @@ class LlDecoder {
     }
 
     // A length or distance from its prefix code and extra bits
-    fn read_prefixed(prefix: uint) uint {
+    fn read_prefixed(data: local &[u8], prefix: uint) uint {
         if prefix < 4 : return prefix + 1
         let extra_bits = (prefix - 2) >> 1
         let offset: uint = (2 + (prefix & 1)) << extra_bits
-        return offset + this.read_bits(extra_bits) + 1
+        return offset + this.read_bits(data, extra_bits) + 1
     }
-}
 
-fn cache_hash(argb: uint, bits: uint) uint {
-    return ((0x1e35a7bd * argb) & 0xffffffff) >> (32 - bits)
-}
-
-// Distance codes up to 120 name a pixel by offset in the plane
-fn plane_distance(code: uint, width: uint) uint {
-    if code > 120 : return code - 120
-    let dx = distance_map[(code - 1) * 2].to(int)
-    let dy = distance_map[(code - 1) * 2 + 1].to(int)
-    let distance = dx + dy * width.to(int)
-    return distance < 1 ? 1 : distance.to(uint)
-}
-
-fn decode_vp8l(data: local &[u8]) Image !ImageError {
-    if data.length < 5 || data[0] != VP8L_SIGNATURE : throw .invalid("Bad VP8L header")
-    let bytes = [u8]{ 0 x data.length - 1 }
-    mem.copy(data.view(1, data.length - 1), bytes)
-    let decoder = LlDecoder{ data: bytes }
-    let width = decoder.read_bits(14) + 1
-    let height = decoder.read_bits(14) + 1
-    let has_alpha = decoder.read_bits(1) == 1
-    if decoder.read_bits(3) != 0 : throw .invalid("Unknown VP8L version")
-    if width * height > MAX_PIXELS : throw .too_large("The image exceeds MAX_PIXELS")
-    let pixels = decoder.read_image(width, height) !>
-    return argb_to_image(pixels, width, height, has_alpha ? 4 : 3) !>
-}
-
-extend LlDecoder {
     // A full picture: its transforms, then the pixels, then the transforms undone
-    fn read_image(width: uint, height: uint) mut &[uint] !ImageError {
+    fn read_image(data: local &[u8], width: uint, height: uint) mut &[u32] !ImageError {
         let transforms = Array[LlTransform]{}
         let coded_width = width
         let seen: uint = 0
-        while this.read_bits(1) == 1 {
-            let type = this.read_bits(2)
+        while this.read_bits(data, 1) == 1 {
+            let type = this.read_bits(data, 2)
             if (seen & (1 << type)) != 0 : throw .invalid("Repeated VP8L transform")
             seen = seen | (1 << type)
             let transform = LlTransform{ type: type }
             if type == TRANSFORM_PREDICTOR || type == TRANSFORM_COLOR {
-                transform.size_bits = this.read_bits(3) + 2
+                transform.size_bits = this.read_bits(data, 3) + 2
                 let block_width = (coded_width + (1 << transform.size_bits) - 1) >> transform.size_bits
                 let block_height = (height + (1 << transform.size_bits) - 1) >> transform.size_bits
-                transform.data = this.read_pixels(block_width, block_height, false) !>
+                transform.data = this.read_pixels(data, block_width, block_height, false) !>
             } else if type == TRANSFORM_COLOR_INDEXING {
-                let colors = this.read_bits(8) + 1
-                let palette = this.read_pixels(colors, 1, false) !>
+                let colors = this.read_bits(data, 8) + 1
+                let palette = this.read_pixels(data, colors, 1, false) !>
                 // Entries are stored as differences from the previous one, per channel
                 let i: uint = 1
                 while i < colors {
@@ -474,7 +570,7 @@ extend LlDecoder {
             }
             transforms.append(transform)
         }
-        let pixels = this.read_pixels(coded_width, height, true) !>
+        let pixels = this.read_pixels(data, coded_width, height, true) !>
         // Undo in reverse order; each transform sees the width the next one produced
         let i = transforms.length
         while i > 0 {
@@ -495,25 +591,55 @@ extend LlDecoder {
     }
 }
 
-fn add_channels(a: uint, b: uint) uint {
-    return (((a & 0xff00ff00) + (b & 0xff00ff00)) & 0xff00ff00) | (((a & 0x00ff00ff) + (b & 0x00ff00ff)) & 0x00ff00ff)
+fn cache_hash(argb: u32, bits: uint) uint $inline {
+    return ((0x1e35a7bd * argb.to(uint)) & 0xffffffff) >> (32 - bits)
 }
 
-fn average2(a: uint, b: uint) uint {
-    return (((a ^ b) & 0xfefefefe) >> 1) + (a & b)
+// Distance codes up to 120 name a pixel by offset in the plane
+fn plane_distance(code: uint, width: uint) uint {
+    if code > 120 : return code - 120
+    let dx = distance_map[(code - 1) * 2].to(int)
+    let dy = distance_map[(code - 1) * 2 + 1].to(int)
+    let distance = dx + dy * width.to(int)
+    return distance < 1 ? 1 : distance.to(uint)
 }
 
-fn expand_palette(packed: local mut &[uint], transform: LlTransform, packed_width: uint, width: uint, height: uint) mut &[uint] {
+fn decode_vp8l(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    if data.length < 5 || data[0] != VP8L_SIGNATURE : throw .invalid("Bad VP8L header")
+    let stream = data.view(1, data.length - 1)
+    let decoder = LlDecoder{}
+    let width = decoder.read_bits(stream, 14) + 1
+    let height = decoder.read_bits(stream, 14) + 1
+    let has_alpha = decoder.read_bits(stream, 1) == 1
+    if decoder.read_bits(stream, 3) != 0 : throw .invalid("Unknown VP8L version")
+    check_decode_limits(width, height, options) !>
+    let pixels = decoder.read_image(stream, width, height) !>
+    return argb_to_image(pixels, width, height, has_alpha ? 4 : 3) !>
+}
+
+fn add_channels(a: u32, b: u32) u32 $inline {
+    let au = a.to(uint)
+    let bu = b.to(uint)
+    return ((((au & 0xff00ff00) + (bu & 0xff00ff00)) & 0xff00ff00) | (((au & 0x00ff00ff) + (bu & 0x00ff00ff)) & 0x00ff00ff)).to(u32)
+}
+
+fn average2(a: u32, b: u32) u32 $inline {
+    let au = a.to(uint)
+    let bu = b.to(uint)
+    return ((((au ^ bu) & 0xfefefefe) >> 1) + (au & bu)).to(u32)
+}
+
+fn expand_palette(packed: local &[u32], transform: LlTransform, packed_width: uint, width: uint, height: uint) mut &[u32] {
     let palette = transform.data
     let bits = transform.width_bits
     let per_pixel: uint = 8 >> bits
     let mask: uint = (1 << per_pixel) - 1
-    let out = [uint]{ 0 x width * height }
+    let out = [u32]{ 0 x width * height }
     let y: uint = 0
     while y < height {
         let x: uint = 0
         while x < width {
-            let packed_pixel = packed[y * packed_width + (x >> bits)]
+            let packed_pixel = packed[y * packed_width + (x >> bits)].to(uint)
             let shift = (x & ((1 << bits) - 1)) * per_pixel
             let index = ((packed_pixel >> 8) >> shift) & mask
             // An index past the palette is transparent black
@@ -525,14 +651,14 @@ fn expand_palette(packed: local mut &[uint], transform: LlTransform, packed_widt
     return out
 }
 
-fn add_green(pixels: local mut &[uint]) {
+fn add_green(pixels: local mut &[u32]) {
     let i: uint = 0
     while i < pixels.length {
-        let argb = pixels[i]
+        let argb = pixels[i].to(uint)
         let green = (argb >> 8) & 0xff
         let red = (((argb >> 16) & 0xff) + green) & 0xff
         let blue = ((argb & 0xff) + green) & 0xff
-        pixels[i] = (argb & 0xff00ff00) | (red << 16) | blue
+        pixels[i] = ((argb & 0xff00ff00) | (red << 16) | blue).to(u32)
         i++
     }
 }
@@ -544,29 +670,29 @@ fn color_delta(multiplier: uint, channel: uint) int {
     return (m * c) >> 5
 }
 
-fn undo_color_transform(pixels: local mut &[uint], transform: LlTransform, width: uint, height: uint) {
+fn undo_color_transform(pixels: local mut &[u32], transform: LlTransform, width: uint, height: uint) {
     let bits = transform.size_bits
     let blocks_per_row = (width + (1 << bits) - 1) >> bits
     let y: uint = 0
     while y < height {
         let x: uint = 0
         while x < width {
-            let element = transform.data[(y >> bits) * blocks_per_row + (x >> bits)]
+            let element = transform.data[(y >> bits) * blocks_per_row + (x >> bits)].to(uint)
             let green_to_red = element & 0xff
             let green_to_blue = (element >> 8) & 0xff
             let red_to_blue = (element >> 16) & 0xff
-            let argb = pixels[y * width + x]
+            let argb = pixels[y * width + x].to(uint)
             let green = (argb >> 8) & 0xff
             let red = (((argb >> 16) & 0xff).to(int) + color_delta(green_to_red, green)) & 0xff
             let blue = ((argb & 0xff).to(int) + color_delta(green_to_blue, green) + color_delta(red_to_blue, red.to(uint))) & 0xff
-            pixels[y * width + x] = (argb & 0xff00ff00) | (red.to(uint) << 16) | blue.to(uint)
+            pixels[y * width + x] = ((argb & 0xff00ff00) | (red.to(uint) << 16) | blue.to(uint)).to(u32)
             x++
         }
         y++
     }
 }
 
-fn undo_predictor(pixels: local mut &[uint], transform: LlTransform, width: uint, height: uint) {
+fn undo_predictor(pixels: local mut &[u32], transform: LlTransform, width: uint, height: uint) {
     let bits = transform.size_bits
     let blocks_per_row = (width + (1 << bits) - 1) >> bits
     // The first pixel predicts from opaque black, the rest of the first row from the
@@ -583,7 +709,7 @@ fn undo_predictor(pixels: local mut &[uint], transform: LlTransform, width: uint
         pixels[row] = add_channels(pixels[row], pixels[row - width])
         x = 1
         while x < width {
-            let mode = (transform.data[(y >> bits) * blocks_per_row + (x >> bits)] >> 8) & 0xf
+            let mode = (transform.data[(y >> bits) * blocks_per_row + (x >> bits)].to(uint) >> 8) & 0xf
             let at = row + x
             pixels[at] = add_channels(pixels[at], predict(mode, pixels, at, width))
             x++
@@ -594,7 +720,7 @@ fn undo_predictor(pixels: local mut &[uint], transform: LlTransform, width: uint
 
 // The prediction of predictor `mode` for the pixel at `at`, from the pixels before it; not for
 // the first row or column
-fn predict(mode: uint, pixels: local &[uint], at: uint, width: uint) uint $inline {
+fn predict(mode: uint, pixels: local &[u32], at: uint, width: uint) u32 $inline {
     let left = pixels[at - 1]
     let top = pixels[at - width]
     let top_left = pixels[at - width - 1]
@@ -616,8 +742,8 @@ fn predict(mode: uint, pixels: local &[uint], at: uint, width: uint) uint $inlin
     return 0xff000000
 }
 
-fn channel(argb: uint, shift: uint) int {
-    return ((argb >> shift) & 0xff).to(int)
+fn channel(argb: u32, shift: uint) int $inline {
+    return ((argb.to(uint) >> shift) & 0xff).to(int)
 }
 
 fn abs_diff(a: int, b: int) int {
@@ -625,7 +751,7 @@ fn abs_diff(a: int, b: int) int {
 }
 
 // Picks left or top, whichever the gradient estimate is closer to
-fn select_predictor(left: uint, top: uint, top_left: uint) uint {
+fn select_predictor(left: u32, top: u32, top_left: u32) u32 {
     let to_left: int = 0
     let to_top: int = 0
     let shift: uint = 0
@@ -644,17 +770,17 @@ fn clamp_channel(value: int) uint {
     return value.to(uint)
 }
 
-fn clamp_add_subtract_full(a: uint, b: uint, c: uint) uint {
+fn clamp_add_subtract_full(a: u32, b: u32, c: u32) u32 {
     let out: uint = 0
     let shift: uint = 0
     while shift < 32 {
         out = out | (clamp_channel(channel(a, shift) + channel(b, shift) - channel(c, shift)) << shift)
         shift += 8
     }
-    return out
+    return out.to(u32)
 }
 
-fn clamp_add_subtract_half(a: uint, b: uint) uint {
+fn clamp_add_subtract_half(a: u32, b: u32) u32 {
     let out: uint = 0
     let shift: uint = 0
     while shift < 32 {
@@ -662,16 +788,16 @@ fn clamp_add_subtract_half(a: uint, b: uint) uint {
         out = out | (clamp_channel(va + (va - channel(b, shift)) / 2) << shift)
         shift += 8
     }
-    return out
+    return out.to(u32)
 }
 
-fn argb_to_image(pixels: local &[uint], width: uint, height: uint, channels: u8) Image !ImageError {
+fn argb_to_image(pixels: local &[u32], width: uint, height: uint, channels: u8) Image !ImageError {
     let image = Image.new(width, height, channels) !>
     let c = channels.to(uint)
     let out = image.pixels
     let i: uint = 0
     while i < pixels.length {
-        let argb = pixels[i]
+        let argb = pixels[i].to(uint)
         let at = i * c
         out[at] = ((argb >> 16) & 0xff).to(u8)
         out[at + 1] = ((argb >> 8) & 0xff).to(u8)

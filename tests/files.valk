@@ -10,7 +10,18 @@ test "Files: write and read a PNG by path" {
     assert(back.get(1, 1, 2) == 3 && back.get(1, 1, 3) == 4 && back.get(0, 0, 3) == 0)
     fs.delete_file(path) ! {}
     img.write("x.tiff") ! assert(E is .unsupported)
-    image.read("/nonexistent/none.png") ! assert(E is .invalid)
+    let missing_failed = false
+    image.read("/nonexistent/none.png") ! {
+        assert(E is .invalid && E.message.contains("open"))
+        missing_failed = true
+    }
+    assert(missing_failed)
+    let bad_write = false
+    img.write("/nonexistent_dir_xyz/out.png") ! {
+        assert(E is .invalid && E.message.contains("open"))
+        bad_write = true
+    }
+    assert(bad_write)
 }
 
 test "Files: the extension picks JPEG, WebP, GIF and BMP" {

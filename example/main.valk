@@ -1,10 +1,12 @@
 use image
 
 // Makes a 300x200 thumbnail: `valk build . --run -- photo.jpg thumb.jpg`
-// The formats follow the file extensions: .png, .jpg/.jpeg or .bmp
+// The formats follow the file extensions: .png, .jpg/.jpeg, .webp, .gif or .bmp
 fn main(args: Array[String]) {
     let from = args.get(1) !? "photo.jpg"
     let to = args.get(2) !? "thumb.jpg"
+    let info = image.probe_file(from) ! panic("Cannot inspect " + from + ": " + E.message)
+    println("Input: " + info.width + "x" + info.height + " (" + info.channels + "ch)")
     let photo = image.read(from) ! panic("Cannot read " + from + ": " + E.message)
     let thumb = photo.cover(300, 200) ! panic("Cannot resize: " + E.message)
     thumb.write(to) ! panic("Cannot write " + to + ": " + E.message)

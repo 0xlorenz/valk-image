@@ -3,19 +3,48 @@ use valk.mem
 use valk.compress
 
 value PNG_SIGNATURE ("\x89PNG\r\n\x1a\n")
+value PNG_IDAT_CHUNK_SIZE (65536)
+
+// Streams zlib output directly into PNG IDAT chunks on `out` without buffering the whole file
+class PngIdatWriter is io.Writer {
+    out: io.Writer
+    buf: ByteBuffer (ByteBuffer.new(PNG_IDAT_CHUNK_SIZE))
+    written: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let pos: uint = 0
+        while pos < data.length {
+            let space = PNG_IDAT_CHUNK_SIZE - this.buf.length
+            let rem = data.length - pos
+            let take = rem < space ? rem : space
+            this.buf.write(data.view(pos, take))
+            pos += take
+            if this.buf.length >= PNG_IDAT_CHUNK_SIZE : this.flush_chunk() !>
+        }
+        return data.length
+    }
+
+    fn flush_chunk() !io.IoError {
+        if this.buf.length == 0 : return
+        this.written += write_png_chunk_to(this.out, "IDAT", this.buf) !>
+        this.buf.clear()
+    }
+}
 
 extend Image {
-    /// Encodes the image as PNG: 8-bit gray, RGB or RGBA, one IDAT chunk.
+    /// Encodes the image as PNG: 8-bit gray, RGB or RGBA.
+    ///
+    /// Uses adaptive per-row filtering (None, Sub, Up, Average, Paeth) when `level > 0`,
+    /// or unfiltered rows when `level == 0`.
     + fn encode_png(level: uint (6)) String {
         let out = ByteBuffer.new(this.pixels.length / 2 + 64)
         this.encode_png_into(out, level) ! panic("A ByteBuffer write cannot fail")
         return out.into_string()
     }
 
-    /// Writes the image as PNG to `out` and returns the bytes written; see `encode_png`.
+    /// Streams the image as PNG to `out` and returns the bytes written; see `encode_png`.
     + fn encode_png_into(out: io.Writer, level: uint (6)) uint !io.IoError {
-        let buf = ByteBuffer.new(this.pixels.length / 2 + 64)
-        buf.write(PNG_SIGNATURE)
+        let written = write_all(out, PNG_SIGNATURE) !>
         let header = ByteBuffer.new(13)
         header.write_u32_be(this.width.to(u32))
         header.write_u32_be(this.height.to(u32))
@@ -24,36 +53,141 @@ extend Image {
         header.write_byte(0)
         header.write_byte(0)
         header.write_byte(0)
-        write_png_chunk(buf, "IHDR", header)
-        // Each row is preceded by its filter type; `Sub` predicts from the pixel to the
-        // left, which compresses photos and gradients far better than no filter
+        written += write_png_chunk_to(out, "IHDR", header) !>
+
         let stride = this.stride
         let c = this.channels.to(uint)
-        let raw = ByteBuffer.new((stride + 1) * this.height)
+        let idat_writer = PngIdatWriter { out: out }
+        let compressor = compress.Compressor.new(idat_writer, compress.Format.zlib, level)
+        // Reusable row scratch buffers: 1 filter byte + `stride` filtered bytes
+        let best = [u8]{ 0 x stride + 1 }
+        let cand = [u8]{ 0 x (level > 0 ? stride + 1 : 0) }
+        let empty_row = [u8]{ 0 x stride }
+
         let y: uint = 0
         while y < this.height {
-            let row = this.row(y)
-            raw.write_byte(1)
-            let x: uint = 0
-            while x < stride {
-                let left = x >= c ? row[x - c] : 0
-                raw.write_byte(row[x] - left)
-                x++
+            let row = this.row_view(y)
+            if level == 0 {
+                best[0] = 0
+                mem.copy(row, best.view(1, stride))
+                compressor.write(best) !>
+            } else {
+                let prev = y > 0 ? this.row_view(y - 1) : empty_row
+                select_png_filter(row, prev, c, best, cand)
+                compressor.write(best) !>
             }
             y++
         }
-        write_png_chunk(buf, "IDAT", compress.zlib(raw, level))
-        write_png_chunk(buf, "IEND", "")
-        return out.write(buf) !>
+        compressor.close() !>
+        idat_writer.flush_chunk() !>
+        written += idat_writer.written
+        written += write_png_chunk_to(out, "IEND", "") !>
+        return written
     }
 }
 
-fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
-    out.write_u32_be(data.length.to(u32))
-    out.write(type)
-    out.write(data)
+fn write_png_chunk_to(out: io.Writer, type: String, data: local &[u8]) uint !io.IoError {
+    let head = ByteBuffer.new(8)
+    head.write_u32_be(data.length.to(u32))
+    head.write(type)
+    let written = write_all(out, head) !>
+    if data.length > 0 : written += write_all(out, data) !>
     let crc = compress.crc32(data, compress.crc32(type))
-    out.write_u32_be(crc)
+    let tail = ByteBuffer.new(4)
+    tail.write_u32_be(crc)
+    written += write_all(out, tail) !>
+    return written
+}
+
+// Evaluates all five PNG row filters and writes the one with lowest sum of absolute
+// signed byte values into `best` (filter byte at index 0, filtered bytes at 1..).
+fn select_png_filter(row: local &[u8], prev: local &[u8], bpp: uint, best: local mut &[u8], cand: local mut &[u8]) {
+    let stride = row.length
+    // Filter 0: None
+    let best_sad: uint = 0
+    best[0] = 0
+    let x: uint = 0
+    while x < stride {
+        let v = row[x]
+        best[x + 1] = v
+        best_sad += signed_abs_u8(v)
+        x++
+    }
+    if best_sad == 0 : return
+
+    // Filter 1: Sub
+    let sad: uint = 0
+    cand[0] = 1
+    x = 0
+    while x < stride {
+        let a: u8 = x >= bpp ? row[x - bpp] : 0
+        let f = row[x] - a
+        cand[x + 1] = f
+        sad += signed_abs_u8(f)
+        if sad >= best_sad : break
+        x++
+    }
+    if x == stride && sad < best_sad {
+        best_sad = sad
+        mem.copy(cand, best)
+    }
+
+    // Filter 2: Up
+    sad = 0
+    cand[0] = 2
+    x = 0
+    while x < stride {
+        let f = row[x] - prev[x]
+        cand[x + 1] = f
+        sad += signed_abs_u8(f)
+        if sad >= best_sad : break
+        x++
+    }
+    if x == stride && sad < best_sad {
+        best_sad = sad
+        mem.copy(cand, best)
+    }
+
+    // Filter 3: Average
+    sad = 0
+    cand[0] = 3
+    x = 0
+    while x < stride {
+        let a: uint = x >= bpp ? row[x - bpp].to(uint) : 0
+        let b: uint = prev[x].to(uint)
+        let f = row[x] - ((a + b) >> 1).to(u8)
+        cand[x + 1] = f
+        sad += signed_abs_u8(f)
+        if sad >= best_sad : break
+        x++
+    }
+    if x == stride && sad < best_sad {
+        best_sad = sad
+        mem.copy(cand, best)
+    }
+
+    // Filter 4: Paeth
+    sad = 0
+    cand[0] = 4
+    x = 0
+    while x < stride {
+        let a: uint = x >= bpp ? row[x - bpp].to(uint) : 0
+        let b: uint = prev[x].to(uint)
+        let c: uint = x >= bpp ? prev[x - bpp].to(uint) : 0
+        let f = row[x] - paeth(a, b, c).to(u8)
+        cand[x + 1] = f
+        sad += signed_abs_u8(f)
+        if sad >= best_sad : break
+        x++
+    }
+    if x == stride && sad < best_sad {
+        mem.copy(cand, best)
+    }
+}
+
+fn signed_abs_u8(v: u8) uint $inline {
+    let u = v.to(uint)
+    return u <= 128 ? u : 256 - u
 }
 
 /// Whether `data` starts with the PNG signature.
@@ -69,6 +203,11 @@ fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
 /// image, gray with alpha and palettes with transparency become RGBA, the rest RGB or RGBA
 /// as stored. Malformed files throw `invalid` with a message naming the chunk.
 + fn decode_png(data: local &[u8]) Image !ImageError {
+    return decode_png_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes a PNG image like `decode_png`, enforcing `options`.
++ fn decode_png_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
     if !is_png(data) : throw .invalid("Not a PNG file")
     let pos: uint = 8
     let width: uint = 0
@@ -78,7 +217,10 @@ fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
     let interlace: u8 = 0
     let palette: ?String = null
     let trns: ?String = null
-    let idat = ByteBuffer.new(data.length)
+    let first_idat_start: uint = 0
+    let first_idat_len: uint = 0
+    let idat_count: uint = 0
+    let idat_buf: ?ByteBuffer = null
     let seen_header = false
     let seen_end = false
     while !seen_end {
@@ -90,6 +232,7 @@ fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
         let crc = read_u32_be(data, pos + 8 + length)
         if crc != compress.crc32(body, compress.crc32(type)) : throw .invalid("Bad CRC in " + type + " chunk")
         if type == "IHDR" {
+            if seen_header : throw .invalid("Duplicate IHDR chunk")
             if length != 13 : throw .invalid("IHDR chunk has the wrong size")
             width = read_u32_be(body, 0).to(uint)
             height = read_u32_be(body, 4).to(uint)
@@ -99,11 +242,24 @@ fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
             interlace = body[12]
             seen_header = true
         } else if type == "PLTE" {
+            if length == 0 || length % 3 != 0 || length > 768 : throw .invalid("PLTE chunk has an invalid size")
             palette = body.to_string()
         } else if type == "tRNS" {
             trns = body.to_string()
         } else if type == "IDAT" {
-            idat.write(body)
+            if idat_count == 0 {
+                first_idat_start = pos + 8
+                first_idat_len = length
+            } else {
+                if !isset(idat_buf) {
+                    let b = ByteBuffer.new(first_idat_len + length + 64)
+                    b.write(data.view(first_idat_start, first_idat_len))
+                    idat_buf = b
+                }
+                let b = idat_buf
+                if isset(b) : b.write(body)
+            }
+            idat_count++
         } else if type == "IEND" {
             seen_end = true
         }
@@ -112,9 +268,8 @@ fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
     }
     if !seen_header : throw .invalid("Missing IHDR chunk")
     if interlace > 1 : throw .invalid("Unknown interlace method")
-    if width == 0 || height == 0 || width > MAX_PIXELS || height > MAX_PIXELS || width * height > MAX_PIXELS {
-        throw .too_large("The image exceeds MAX_PIXELS")
-    }
+    if width == 0 || height == 0 : throw .invalid("Empty PNG image")
+    check_decode_limits(width, height, options) !>
 
     // Samples per pixel as stored, and the channels of the image produced
     let samples: uint = 0
@@ -148,20 +303,30 @@ fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
     // Interlaced files hold seven passes of filtered rows, each a smaller picture of every
     // n-th pixel; plain files are one pass covering everything
     let raw_size: uint = 0
+    let max_stride: uint = 0
     let passes = interlace == 1 ? 7 : 1
     let pass: uint = 0
     while pass < passes {
         let pw = pass_size(width, pass, true, interlace == 1)
         let ph = pass_size(height, pass, false, interlace == 1)
-        if pw > 0 && ph > 0 : raw_size += ((pw * bits_per_pixel + 7) / 8 + 1) * ph
+        if pw > 0 && ph > 0 {
+            let st = (pw * bits_per_pixel + 7) / 8
+            if st > max_stride : max_stride = st
+            raw_size += (st + 1) * ph
+        }
         pass++
     }
-    let raw = compress.unzlib(idat, raw_size) ! throw .invalid("Corrupt image data")
+    let idat_multi = idat_buf
+    let raw = isset(idat_multi)
+        ? (compress.unzlib(idat_multi, raw_size) ! throw .invalid("Corrupt image data"))
+        : (compress.unzlib(idat_count > 0 ? data.view(first_idat_start, first_idat_len) : data.view(0, 0), raw_size) ! throw .invalid("Corrupt image data"))
     if raw.bytes != raw_size : throw .invalid("Image data has the wrong size")
     // Allocated only now that the data has been found to fill it
     let image = Image.new(width, height, out_channels) !>
-    let rows = [u8]{ 0 x raw_size }
-    mem.copy(raw, rows)
+    // Unfilter row-by-row with two small row buffers instead of duplicating raw_size
+    let prev_row = [u8]{ 0 x max_stride }
+    let curr_row = [u8]{ 0 x max_stride }
+    let expanded = interlace == 1 ? [u8]{ 0 x width * out_channels.to(uint) } : [u8]{ 0 x 0 }
 
     let offset: uint = 0
     pass = 0
@@ -173,22 +338,24 @@ fn write_png_chunk(out: ByteBuffer, type: String, data: local &[u8]) {
             continue
         }
         let stride = (pw * bits_per_pixel + 7) / 8
-        let size = (stride + 1) * ph
-        // Undo the row filters in place, each row against the one above
-        unfilter_rows(rows.view(offset, size), ph, stride, bytes_per_pixel) !>
-        let expanded = interlace == 1 ? [u8]{ 0 x pw * out_channels.to(uint) } : image.row(0)
         let y: uint = 0
         while y < ph {
-            let row = rows.view(offset + y * (stride + 1) + 1, stride)
+            let row_start = offset + y * (stride + 1)
+            let filter = raw[row_start]
+            unfilter_row(raw.view(row_start + 1, stride), prev_row, curr_row, stride, bytes_per_pixel, filter, y > 0) !>
             if interlace == 0 {
-                expand_row(row, image.row(y), width, color_type, bit_depth, out_channels, palette, trns)
+                expand_row(curr_row.view(0, stride), image.row(y), width, color_type, bit_depth, out_channels, palette, trns)
             } else {
-                expand_row(row, expanded, pw, color_type, bit_depth, out_channels, palette, trns)
-                scatter_pass(expanded, image, pass, y)
+                let exp_view = expanded.view(0, pw * out_channels.to(uint))
+                expand_row(curr_row.view(0, stride), exp_view, pw, color_type, bit_depth, out_channels, palette, trns)
+                scatter_pass(exp_view, image, pass, y)
             }
+            let swap = prev_row
+            prev_row = curr_row
+            curr_row = swap
             y++
         }
-        offset += size
+        offset += (stride + 1) * ph
         pass++
     }
     return image
@@ -231,37 +398,51 @@ fn read_u32_be(data: local &[u8], at: uint) u32 {
     return (data[at].to(u32) << 24) | (data[at + 1].to(u32) << 16) | (data[at + 2].to(u32) << 8) | data[at + 3].to(u32)
 }
 
-fn unfilter_rows(rows: local mut &[u8], height: uint, stride: uint, bpp: uint) !ImageError {
-    let y: uint = 0
-    while y < height {
-        let base = y * (stride + 1)
-        let filter = rows[base]
-        let start = base + 1
-        let prev_start = start - stride - 1
+fn unfilter_row(src: local &[u8], prev: local &[u8], dst: local mut &[u8], stride: uint, bpp: uint, filter: u8, has_prev: bool) !ImageError {
+    if filter == 0 {
+        mem.copy(src, dst.view(0, stride))
+        return
+    }
+    if filter == 1 {
         let x: uint = 0
         while x < stride {
-            let at = start + x
-            let a: uint = x >= bpp ? rows[at - bpp].to(uint) : 0
-            let b: uint = y > 0 ? rows[prev_start + x].to(uint) : 0
-            let c: uint = (y > 0 && x >= bpp) ? rows[prev_start + x - bpp].to(uint) : 0
-            let value = rows[at].to(uint)
-            if filter == 0 {
-            } else if filter == 1 {
-                value += a
-            } else if filter == 2 {
-                value += b
-            } else if filter == 3 {
-                value += (a + b) / 2
-            } else if filter == 4 {
-                value += paeth(a, b, c)
-            } else {
-                throw .invalid("Unknown row filter")
-            }
-            rows[at] = (value & 255).to(u8)
+            let a: uint = x >= bpp ? dst[x - bpp].to(uint) : 0
+            dst[x] = ((src[x].to(uint) + a) & 255).to(u8)
             x++
         }
-        y++
+        return
     }
+    if filter == 2 {
+        let x: uint = 0
+        while x < stride {
+            let b: uint = has_prev ? prev[x].to(uint) : 0
+            dst[x] = ((src[x].to(uint) + b) & 255).to(u8)
+            x++
+        }
+        return
+    }
+    if filter == 3 {
+        let x: uint = 0
+        while x < stride {
+            let a: uint = x >= bpp ? dst[x - bpp].to(uint) : 0
+            let b: uint = has_prev ? prev[x].to(uint) : 0
+            dst[x] = ((src[x].to(uint) + ((a + b) >> 1)) & 255).to(u8)
+            x++
+        }
+        return
+    }
+    if filter == 4 {
+        let x: uint = 0
+        while x < stride {
+            let a: uint = x >= bpp ? dst[x - bpp].to(uint) : 0
+            let b: uint = has_prev ? prev[x].to(uint) : 0
+            let c: uint = (has_prev && x >= bpp) ? prev[x - bpp].to(uint) : 0
+            dst[x] = ((src[x].to(uint) + paeth(a, b, c)) & 255).to(u8)
+            x++
+        }
+        return
+    }
+    throw .invalid("Unknown row filter")
 }
 
 fn paeth(a: uint, b: uint, c: uint) uint {

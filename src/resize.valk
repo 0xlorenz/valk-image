@@ -1,4 +1,5 @@
 use valk.math
+use valk.mem
 
 /// How `resize` samples the source.
 ///
@@ -17,21 +18,72 @@ value PI (3.141592653589793)
 extend Image {
     /// Returns the image scaled to `width` by `height` with `filter`.
     ///
-    /// Scaling works in two passes, rows then columns, so a large image costs about
-    /// `width * height` weighted sums per pass. Throws `range` for an empty size.
+    /// Scaling works in two passes along the axes, picking the order with the smaller
+    /// intermediate image. RGBA images are resampled with premultiplied alpha so
+    /// transparent edges do not bleed dark fringes. Throws `range` for an empty size or
+    /// `too_large` when the target exceeds `MAX_PIXELS`.
     + fn resize(width: uint, height: uint, filter: Filter (Filter.lanczos)) SELF !ImageError {
         if width == 0 || height == 0 : throw .range("Empty resize")
+        check_dimensions(width, height, this.channels) !>
         if width == this.width && height == this.height : return this.clone()
-        if filter == Filter.nearest : return this.resize_nearest(width, height) !>
-        let pass = this.resample_rows(width, filter) !>
-        return pass.resample_columns(height, filter) !>
+        let out = SELF.new(width, height, this.channels) !>
+        this.resize_into(out, filter) !>
+        return out
+    }
+
+    /// Scales the image into `dst` using `filter`, avoiding an output allocation.
+    ///
+    /// `dst` must have the same `channels` as the receiver. Throws `range` when channels
+    /// differ.
+    + fn resize_into(dst: Image, filter: Filter (Filter.lanczos)) !ImageError {
+        if dst.channels != this.channels : throw .range("Destination image channels do not match")
+        let width = dst.width
+        let height = dst.height
+        if width == this.width && height == this.height {
+            mem.copy(this.pixels, dst.pixels)
+            return
+        }
+        if filter == Filter.nearest {
+            this.resize_nearest_into(dst)
+            return
+        }
+        if this.channels == 4 {
+            this.resize_rgba_into(dst, filter) !>
+            return
+        }
+        if width == this.width {
+            resample_columns_u8(this.pixels, this.width, this.height, dst.pixels, height, this.channels.to(uint), filter)
+            return
+        }
+        if height == this.height {
+            resample_rows_u8(this.pixels, this.width, this.height, dst.pixels, width, this.channels.to(uint), filter)
+            return
+        }
+        // Pick the pass order with the smaller intermediate image
+        let c = this.channels.to(uint)
+        if width * this.height <= this.width * height {
+            check_dimensions(width, this.height, this.channels) !>
+            let mid = [u8]{ 0 x width * this.height * c }
+            resample_rows_u8(this.pixels, this.width, this.height, mid, width, c, filter)
+            resample_columns_u8(mid, width, this.height, dst.pixels, height, c, filter)
+        } else {
+            check_dimensions(this.width, height, this.channels) !>
+            let mid = [u8]{ 0 x this.width * height * c }
+            resample_columns_u8(this.pixels, this.width, this.height, mid, height, c, filter)
+            resample_rows_u8(mid, this.width, height, dst.pixels, width, c, filter)
+        }
     }
 
     /// Returns the largest image that fits inside `width` by `height` with the same
     /// proportions; an image that already fits is returned unchanged.
+    ///
+    /// Throws `range` for an empty size.
     + fn fit(width: uint, height: uint, filter: Filter (Filter.lanczos)) SELF !ImageError {
+        if width == 0 || height == 0 : throw .range("Empty size")
         if this.width <= width && this.height <= height : return this.clone()
-        let by_width = height * this.width >= width * this.height
+        // At least one of width < this.width or height < this.height holds, so the
+        // compared products never exceed MAX_PIXELS^2 (<= 2^52)
+        let by_width = height >= this.height || (width < this.width && height * this.width >= width * this.height)
         let w = by_width ? width : (height * this.width + this.height / 2) / this.height
         let h = by_width ? (width * this.height + this.width / 2) / this.width : height
         return this.resize(w == 0 ? 1 : w, h == 0 ? 1 : h, filter) !>
@@ -39,8 +91,11 @@ extend Image {
 
     /// Returns exactly `width` by `height`: the image is scaled to cover that size and the
     /// overflow is cropped away evenly on both sides.
+    ///
+    /// Throws `range` for an empty size or `too_large` when the target exceeds `MAX_PIXELS`.
     + fn cover(width: uint, height: uint, filter: Filter (Filter.lanczos)) SELF !ImageError {
         if width == 0 || height == 0 : throw .range("Empty size")
+        check_dimensions(width, height, this.channels) !>
         let by_width = height * this.width <= width * this.height
         let w = by_width ? width : (height * this.width + this.height / 2) / this.height
         let h = by_width ? (width * this.height + this.width / 2) / this.width : height
@@ -50,8 +105,32 @@ extend Image {
         return scaled.crop((w - width) / 2, (h - height) / 2, width, height) !>
     }
 
-    - fn resize_nearest(width: uint, height: uint) SELF !ImageError {
-        let out = SELF.new(width, height, this.channels) !>
+    /// Returns exactly `width` by `height`: the image is scaled to fit inside that size
+    /// while preserving proportions and centered on a `background`-filled canvas.
+    ///
+    /// Throws `range` for an empty size or `too_large` when the target exceeds `MAX_PIXELS`.
+    + fn contain(width: uint, height: uint, background: local &[u8] ("\x00\x00\x00\x00"), filter: Filter (Filter.lanczos)) SELF !ImageError {
+        if width == 0 || height == 0 : throw .range("Empty size")
+        check_dimensions(width, height, this.channels) !>
+        let by_width = height * this.width >= width * this.height
+        let w = by_width ? width : (height * this.width + this.height / 2) / this.height
+        let h = by_width ? (width * this.height + this.width / 2) / this.width : height
+        if w == 0 : w = 1
+        if h == 0 : h = 1
+        if w > width : w = width
+        if h > height : h = height
+        let scaled = this.resize(w, h, filter) !>
+        let canvas = SELF.new(width, height, this.channels) !>
+        canvas.fill(background)
+        let ox = ((width - w) / 2).to(int)
+        let oy = ((height - h) / 2).to(int)
+        canvas.blit(scaled, ox, oy, false)
+        return canvas
+    }
+
+    - fn resize_nearest_into(dst: Image) {
+        let width = dst.width
+        let height = dst.height
         let c = this.channels.to(uint)
         let y: uint = 0
         while y < height {
@@ -60,98 +139,366 @@ extend Image {
             while x < width {
                 let sx = x * this.width / width
                 let from = this.offset(sx, sy)
-                let to = out.offset(x, y)
+                let to = dst.offset(x, y)
                 let k: uint = 0
                 while k < c {
-                    out.pixels[to + k] = this.pixels[from + k]
+                    dst.pixels[to + k] = this.pixels[from + k]
                     k++
                 }
                 x++
             }
             y++
         }
-        return out
     }
 
-    - fn resample_rows(width: uint, filter: Filter) SELF !ImageError {
-        if width == this.width : return this
-        let out = SELF.new(width, this.height, this.channels) !>
-        let weights = Weights.compute(this.width, width, filter)
-        let c = this.channels.to(uint)
-        let sums: [float x 4] = { 0.0... }
-        let y: uint = 0
-        while y < this.height {
-            let src = this.row(y)
-            let dst = out.row(y)
-            let x: uint = 0
-            while x < width {
-                let start = weights.start[x]
-                let count = weights.count[x]
-                let first = x * weights.taps
-                let k: uint = 0
-                while k < c : sums[k++] = 0.0
-                let i: uint = 0
-                while i < count {
-                    let w = weights.values[first + i]
-                    let at = (start + i) * c
-                    k = 0
-                    while k < c {
-                        sums[k] += src[at + k].to(float) * w
-                        k++
-                    }
-                    i++
-                }
-                k = 0
-                while k < c {
-                    dst[x * c + k] = clamp_byte(sums[k])
-                    k++
-                }
-                x++
-            }
-            y++
+    - fn resize_rgba_into(dst: Image, filter: Filter) !ImageError {
+        let width = dst.width
+        let height = dst.height
+        if width == this.width {
+            resample_columns_rgba_single(this.pixels, this.width, this.height, dst.pixels, height, filter)
+            return
         }
-        return out
+        if height == this.height {
+            resample_rows_rgba_single(this.pixels, this.width, this.height, dst.pixels, width, filter)
+            return
+        }
+        // Premultiplied intermediate uses u16 per channel: r*a, g*a, b*a, a*255 (max 65025),
+        // keeping full precision across both passes without halo artifacts
+        if width * this.height <= this.width * height {
+            check_dimensions(width, this.height, 4) !>
+            let mid = [u16]{ 0 x width * this.height * 4 }
+            resample_rows_rgba_premul(this.pixels, this.width, this.height, mid, width, filter)
+            resample_columns_rgba_unpremul(mid, width, this.height, dst.pixels, height, filter)
+        } else {
+            check_dimensions(this.width, height, 4) !>
+            let mid = [u16]{ 0 x this.width * height * 4 }
+            resample_columns_rgba_premul(this.pixels, this.width, this.height, mid, height, filter)
+            resample_rows_rgba_unpremul(mid, this.width, height, dst.pixels, width, filter)
+        }
     }
+}
 
-    - fn resample_columns(height: uint, filter: Filter) SELF !ImageError {
-        if height == this.height : return this
-        let out = SELF.new(this.width, height, this.channels) !>
-        let weights = Weights.compute(this.height, height, filter)
-        let c = this.channels.to(uint)
-        let stride = this.stride
-        let sums: [float x 4] = { 0.0... }
-        let y: uint = 0
-        while y < height {
-            let start = weights.start[y]
-            let count = weights.count[y]
-            let first = y * weights.taps
-            let dst = out.row(y)
-            let x: uint = 0
-            while x < this.width {
-                let k: uint = 0
-                while k < c : sums[k++] = 0.0
-                let i: uint = 0
-                while i < count {
-                    let w = weights.values[first + i]
-                    let at = (start + i) * stride + x * c
-                    k = 0
-                    while k < c {
-                        sums[k] += this.pixels[at + k].to(float) * w
-                        k++
-                    }
-                    i++
-                }
+fn resample_rows_u8(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, c: uint, filter: Filter) {
+    let weights = Weights.compute(src_w, dst_w, filter)
+    let src_stride = src_w * c
+    let dst_stride = dst_w * c
+    let sums: [float x 4] = { 0.0... }
+    let y: uint = 0
+    while y < height {
+        let srow = y * src_stride
+        let drow = y * dst_stride
+        let x: uint = 0
+        while x < dst_w {
+            let start = weights.start[x]
+            let count = weights.count[x]
+            let first = x * weights.taps
+            let k: uint = 0
+            while k < c : sums[k++] = 0.0
+            let i: uint = 0
+            while i < count {
+                let w = weights.values[first + i]
+                let at = srow + (start + i) * c
                 k = 0
                 while k < c {
-                    dst[x * c + k] = clamp_byte(sums[k])
+                    sums[k] += src[at + k].to(float) * w
                     k++
                 }
-                x++
+                i++
             }
-            y++
+            let to = drow + x * c
+            k = 0
+            while k < c {
+                dst[to + k] = clamp_byte(sums[k])
+                k++
+            }
+            x++
         }
-        return out
+        y++
     }
+}
+
+// Accumulates row-by-row for sequential memory access across columns
+fn resample_columns_u8(src: local &[u8], width: uint, src_h: uint, dst: local mut &[u8], dst_h: uint, c: uint, filter: Filter) {
+    let weights = Weights.compute(src_h, dst_h, filter)
+    let stride = width * c
+    let row_sums = [float]{ 0.0 x stride }
+    let y: uint = 0
+    while y < dst_h {
+        let start = weights.start[y]
+        let count = weights.count[y]
+        let first = y * weights.taps
+        let k: uint = 0
+        while k < stride : row_sums[k++] = 0.0
+        let i: uint = 0
+        while i < count {
+            let w = weights.values[first + i]
+            let srow = (start + i) * stride
+            k = 0
+            while k < stride {
+                row_sums[k] += src[srow + k].to(float) * w
+                k++
+            }
+            i++
+        }
+        let drow = y * stride
+        k = 0
+        while k < stride {
+            dst[drow + k] = clamp_byte(row_sums[k])
+            k++
+        }
+        y++
+    }
+}
+
+// Single-pass RGBA horizontal resample with on-the-fly premultiply + unpremultiply
+fn resample_rows_rgba_single(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, filter: Filter) {
+    let weights = Weights.compute(src_w, dst_w, filter)
+    let src_stride = src_w * 4
+    let dst_stride = dst_w * 4
+    let y: uint = 0
+    while y < height {
+        let srow = y * src_stride
+        let drow = y * dst_stride
+        let x: uint = 0
+        while x < dst_w {
+            let start = weights.start[x]
+            let count = weights.count[x]
+            let first = x * weights.taps
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let sa = 0.0
+            let i: uint = 0
+            while i < count {
+                let w = weights.values[first + i]
+                let at = srow + (start + i) * 4
+                let a = src[at + 3].to(float)
+                let wa = w * a
+                sr += src[at].to(float) * wa
+                sg += src[at + 1].to(float) * wa
+                sb += src[at + 2].to(float) * wa
+                sa += wa
+                i++
+            }
+            write_unpremul_pixel(dst, drow + x * 4, sr, sg, sb, sa)
+            x++
+        }
+        y++
+    }
+}
+
+// Single-pass RGBA vertical resample with on-the-fly premultiply + unpremultiply, row-by-row
+fn resample_columns_rgba_single(src: local &[u8], width: uint, src_h: uint, dst: local mut &[u8], dst_h: uint, filter: Filter) {
+    let weights = Weights.compute(src_h, dst_h, filter)
+    let stride = width * 4
+    let row_sums = [float]{ 0.0 x stride }
+    let y: uint = 0
+    while y < dst_h {
+        let start = weights.start[y]
+        let count = weights.count[y]
+        let first = y * weights.taps
+        let k: uint = 0
+        while k < stride : row_sums[k++] = 0.0
+        let i: uint = 0
+        while i < count {
+            let w = weights.values[first + i]
+            let srow = (start + i) * stride
+            let x: uint = 0
+            while x < stride {
+                let a = src[srow + x + 3].to(float)
+                let wa = w * a
+                row_sums[x] += src[srow + x].to(float) * wa
+                row_sums[x + 1] += src[srow + x + 1].to(float) * wa
+                row_sums[x + 2] += src[srow + x + 2].to(float) * wa
+                row_sums[x + 3] += wa
+                x += 4
+            }
+            i++
+        }
+        let drow = y * stride
+        let x: uint = 0
+        while x < stride {
+            write_unpremul_pixel(dst, drow + x, row_sums[x], row_sums[x + 1], row_sums[x + 2], row_sums[x + 3])
+            x += 4
+        }
+        y++
+    }
+}
+
+// Pass 1 (rows): premultiplied u8 -> u16 (r*a, g*a, b*a, a*255)
+fn resample_rows_rgba_premul(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u16], dst_w: uint, filter: Filter) {
+    let weights = Weights.compute(src_w, dst_w, filter)
+    let src_stride = src_w * 4
+    let dst_stride = dst_w * 4
+    let y: uint = 0
+    while y < height {
+        let srow = y * src_stride
+        let drow = y * dst_stride
+        let x: uint = 0
+        while x < dst_w {
+            let start = weights.start[x]
+            let count = weights.count[x]
+            let first = x * weights.taps
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let sa = 0.0
+            let i: uint = 0
+            while i < count {
+                let w = weights.values[first + i]
+                let at = srow + (start + i) * 4
+                let a = src[at + 3].to(float)
+                let wa = w * a
+                sr += src[at].to(float) * wa
+                sg += src[at + 1].to(float) * wa
+                sb += src[at + 2].to(float) * wa
+                sa += wa * 255.0
+                i++
+            }
+            let to = drow + x * 4
+            dst[to] = clamp_u16_premul(sr)
+            dst[to + 1] = clamp_u16_premul(sg)
+            dst[to + 2] = clamp_u16_premul(sb)
+            dst[to + 3] = clamp_u16_premul(sa)
+            x++
+        }
+        y++
+    }
+}
+
+// Pass 2 (columns): premultiplied u16 -> unpremultiplied u8, row-by-row
+fn resample_columns_rgba_unpremul(src: local &[u16], width: uint, src_h: uint, dst: local mut &[u8], dst_h: uint, filter: Filter) {
+    let weights = Weights.compute(src_h, dst_h, filter)
+    let stride = width * 4
+    let row_sums = [float]{ 0.0 x stride }
+    let y: uint = 0
+    while y < dst_h {
+        let start = weights.start[y]
+        let count = weights.count[y]
+        let first = y * weights.taps
+        let k: uint = 0
+        while k < stride : row_sums[k++] = 0.0
+        let i: uint = 0
+        while i < count {
+            let w = weights.values[first + i]
+            let srow = (start + i) * stride
+            k = 0
+            while k < stride {
+                row_sums[k] += src[srow + k].to(float) * w
+                k++
+            }
+            i++
+        }
+        let drow = y * stride
+        let x: uint = 0
+        while x < stride {
+            write_unpremul_pixel(dst, drow + x, row_sums[x], row_sums[x + 1], row_sums[x + 2], row_sums[x + 3] / 255.0)
+            x += 4
+        }
+        y++
+    }
+}
+
+// Pass 1 (columns): premultiplied u8 -> u16 (r*a, g*a, b*a, a*255), row-by-row
+fn resample_columns_rgba_premul(src: local &[u8], width: uint, src_h: uint, dst: local mut &[u16], dst_h: uint, filter: Filter) {
+    let weights = Weights.compute(src_h, dst_h, filter)
+    let stride = width * 4
+    let row_sums = [float]{ 0.0 x stride }
+    let y: uint = 0
+    while y < dst_h {
+        let start = weights.start[y]
+        let count = weights.count[y]
+        let first = y * weights.taps
+        let k: uint = 0
+        while k < stride : row_sums[k++] = 0.0
+        let i: uint = 0
+        while i < count {
+            let w = weights.values[first + i]
+            let srow = (start + i) * stride
+            let x: uint = 0
+            while x < stride {
+                let a = src[srow + x + 3].to(float)
+                let wa = w * a
+                row_sums[x] += src[srow + x].to(float) * wa
+                row_sums[x + 1] += src[srow + x + 1].to(float) * wa
+                row_sums[x + 2] += src[srow + x + 2].to(float) * wa
+                row_sums[x + 3] += wa * 255.0
+                x += 4
+            }
+            i++
+        }
+        let drow = y * stride
+        k = 0
+        while k < stride {
+            dst[drow + k] = clamp_u16_premul(row_sums[k])
+            k++
+        }
+        y++
+    }
+}
+
+// Pass 2 (rows): premultiplied u16 -> unpremultiplied u8
+fn resample_rows_rgba_unpremul(src: local &[u16], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, filter: Filter) {
+    let weights = Weights.compute(src_w, dst_w, filter)
+    let src_stride = src_w * 4
+    let dst_stride = dst_w * 4
+    let y: uint = 0
+    while y < height {
+        let srow = y * src_stride
+        let drow = y * dst_stride
+        let x: uint = 0
+        while x < dst_w {
+            let start = weights.start[x]
+            let count = weights.count[x]
+            let first = x * weights.taps
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let sa = 0.0
+            let i: uint = 0
+            while i < count {
+                let w = weights.values[first + i]
+                let at = srow + (start + i) * 4
+                sr += src[at].to(float) * w
+                sg += src[at + 1].to(float) * w
+                sb += src[at + 2].to(float) * w
+                sa += src[at + 3].to(float) * w
+                i++
+            }
+            write_unpremul_pixel(dst, drow + x * 4, sr, sg, sb, sa / 255.0)
+            x++
+        }
+        y++
+    }
+}
+
+fn write_unpremul_pixel(dst: local mut &[u8], at: uint, sr: float, sg: float, sb: float, sa: float) $inline {
+    if sa <= 0.0 {
+        dst[at] = 0
+        dst[at + 1] = 0
+        dst[at + 2] = 0
+        dst[at + 3] = 0
+        return
+    }
+    let alpha = clamp_byte(sa)
+    if alpha == 0 {
+        dst[at] = 0
+        dst[at + 1] = 0
+        dst[at + 2] = 0
+        dst[at + 3] = 0
+        return
+    }
+    let inv = 1.0 / sa
+    dst[at] = clamp_byte(sr * inv)
+    dst[at + 1] = clamp_byte(sg * inv)
+    dst[at + 2] = clamp_byte(sb * inv)
+    dst[at + 3] = alpha
+}
+
+fn clamp_u16_premul(value: float) u16 {
+    if value <= 0.0 : return 0
+    if value >= 65025.0 : return 65025
+    return (value + 0.5).to(u16)
 }
 
 fn clamp_byte(value: float) u8 {
