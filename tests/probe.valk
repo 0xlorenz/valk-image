@@ -71,7 +71,7 @@ test "Probe: detect_format and header-only probe across all formats" {
 }
 
 test "Probe: probe_file reads headers from disk and preserves fs error details" {
-    let dir = fs.exe_dir() !? "."
+    let dir = fs.exe_dir() ! "."
     let png_path = fs.add(dir, "probe-test.png")
     let gif_path = fs.add(dir, "probe-test.gif")
     let webp_path = fs.add(dir, "probe-test.webp")

@@ -2,7 +2,7 @@ use image
 
 fn asset(name: String) String {
     let files = #embed_dir("assets")
-    return files.get(name) !? ""
+    return files.get(name) ! ""
 }
 
 // The largest and the average difference between two images of the same shape

@@ -2,7 +2,7 @@ use image
 use valk.fs
 
 test "Files: write and read a PNG by path" {
-    let path = fs.add(fs.exe_dir() !? ".", "image-test-round-trip.png")
+    let path = fs.add(fs.exe_dir() ! ".", "image-test-round-trip.png")
     let img = image.Image.new(3, 3, 4) !!
     img.set_pixel(1, 1, .{ 1, 2, 3, 4 })
     img.write(path) !!
@@ -27,7 +27,7 @@ test "Files: write and read a PNG by path" {
 test "Files: the extension picks JPEG, WebP, GIF and BMP" {
     let img = image.Image.new(9, 7, 3) !!
     img.set_pixel(4, 3, .{ 200, 100, 50 })
-    let dir = fs.exe_dir() !? "."
+    let dir = fs.exe_dir() ! "."
     let jpg = fs.add(dir, "image-test-round-trip.jpg")
     let bmp = fs.add(dir, "image-test-round-trip.bmp")
     let gif = fs.add(dir, "image-test-round-trip.gif")

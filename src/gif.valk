@@ -271,7 +271,7 @@ fn read_gif_frame(data: local &[u8], input: GifInput, global_palette: ?String, t
     if width * height > max_pixels : throw .too_large("A frame of the GIF is too large")
     let palette = global_palette
     if (packed & 0x80) != 0 : palette = input.bytes(data, 3 * (1 << ((packed & 7) + 1).to(uint))) !>
-    let colors = palette ?! throw .invalid("A GIF frame has no colour table")
+    let colors = palette ?? throw .invalid("A GIF frame has no colour table")
     let min_code_size = input.byte(data) !>
     // A code takes at least 2 bits and stands for at most 4096 pixels
     if width * height > (data.length - input.pos) * 16384 : throw .invalid("The GIF data is too short for its size")

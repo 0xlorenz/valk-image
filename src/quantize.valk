@@ -149,7 +149,7 @@ fn reduce_palette(img: Image, region: Region, dither: bool) Indexed {
             if box.end - box.start < 2 : continue
             if !isset(widest) || box.error > widest.error : widest = box
         }
-        let box = widest ?! break
+        let box = widest ?? break
         let split = split_box(box, bins, sorted, counts, starts)
         let upper = ColorBox { start: split, end: box.end }
         box.end = split
