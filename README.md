@@ -196,3 +196,7 @@ make test   # runs tests/ against the reference images in tests/assets
 make lint   # builds ./src with --lint --deny-warnings
 make docs   # regenerates docs/api.md and docs/api-full.md
 ```
+
+## License
+
+[MIT](LICENSE).
