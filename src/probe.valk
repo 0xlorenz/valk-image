@@ -12,6 +12,10 @@ use valk.mem
     if is_webp(data) : return probe_webp(data, false) !>
     if is_gif(data) : return probe_gif(data) !>
     if is_bmp(data) : return probe_bmp(data) !>
+    if is_qoi(data) : return probe_qoi(data) !>
+    if is_ico(data) : return probe_ico(data) !>
+    if is_pnm(data) : return probe_pnm(data) !>
+    if is_tga(data) : return probe_tga(data) !>
     throw .invalid("Unknown image format")
 }
 
@@ -60,6 +64,8 @@ fn try_probe_partial(buf: local &[u8]) ?ImageInfo {
     if is_webp(buf) : return probe_webp(buf, true) ! return null
     if is_bmp(buf) : return probe_bmp(buf) ! return null
     if is_jpeg(buf) : return probe_jpeg(buf) ! return null
+    if is_qoi(buf) : return probe_qoi(buf) ! return null
+    if is_pnm(buf) : return probe_pnm(buf) ! return null
     return null
 }
 
@@ -208,6 +214,20 @@ fn probe_webp(data: local &[u8], partial: bool) ImageInfo !ImageError {
             let animated = (body[0] & 0x02) != 0
             let width = read_u24_le(body, 4) + 1
             let height = read_u24_le(body, 7) + 1
+            let frame_count: uint = 1
+            if animated {
+                if partial : throw .invalid("Need full animated WebP to count frames")
+                let frames: uint = 0
+                let scan = pos + 8 + size + (size % 2)
+                while scan + 8 <= end {
+                    let sub_cc = data.view(scan, 4)
+                    let sub_sz = read_u32_le(data, scan + 4).to(uint)
+                    if scan + 8 + sub_sz > end : break
+                    if mem.equals(sub_cc, "ANMF") : frames++
+                    scan += 8 + sub_sz + (sub_sz % 2)
+                }
+                if frames > 0 : frame_count = frames
+            }
             return ImageInfo {
                 format: Format.webp
                 width: width
@@ -216,6 +236,7 @@ fn probe_webp(data: local &[u8], partial: bool) ImageInfo !ImageError {
                 has_alpha: has_alpha
                 orientation: 1
                 animated: animated
+                frame_count: frame_count
             }
         } else if mem.equals(fourcc, "VP8L") {
             if size < 5 || body.length < 5 || body[0] != 0x2f : throw .invalid("Bad VP8L header")
@@ -324,7 +345,6 @@ fn probe_gif(data: local &[u8]) ImageInfo !ImageError {
             throw E
         }
         frames++
-        if frames > 1 && has_alpha : break
     }
     if frames == 0 : throw .invalid("The GIF holds no image")
     return ImageInfo {
@@ -335,6 +355,7 @@ fn probe_gif(data: local &[u8]) ImageInfo !ImageError {
         has_alpha: has_alpha
         orientation: 1
         animated: frames > 1
+        frame_count: frames
     }
 }
 

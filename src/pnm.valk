@@ -1,0 +1,310 @@
+use valk.io
+use valk.mem
+
+// Netpbm formats: PBM (P1/P4), PGM (P2/P5), PPM (P3/P6) and PAM (P7).
+
+/// Whether `data` starts with a Netpbm header (`P1`..`P7`).
++ fn is_pnm(data: local &[u8]) bool {
+    if data.length < 3 || data[0] != 'P' : return false
+    let kind = data[1]
+    if kind < '1' || kind > '7' : return false
+    if !is_pnm_space(data[2]) : return false
+    if kind == '7' {
+        let p = skip_pnm_ws_comments(data, 3)
+        if p + 5 <= data.length && (mem.equals(data.view(p, 5), "WIDTH") || mem.equals(data.view(p, 5), "DEPTH")) : return true
+        if p + 6 <= data.length && (mem.equals(data.view(p, 6), "HEIGHT") || mem.equals(data.view(p, 6), "MAXVAL") || mem.equals(data.view(p, 6), "ENDHDR")) : return true
+        if p + 8 <= data.length && mem.equals(data.view(p, 8), "TUPLTYPE") : return true
+        return false
+    }
+    let p = skip_pnm_ws_comments(data, 3)
+    return p < data.length && data[p] >= '0' && data[p] <= '9'
+}
+
+/// Decodes a Netpbm image (P1–P6 PBM/PGM/PPM or P7 PAM).
++ fn decode_pnm(data: local &[u8]) Image !ImageError {
+    return decode_pnm_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes a Netpbm image like `decode_pnm`, enforcing `options`.
++ fn decode_pnm_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    let hdr = parse_pnm_header(data) !>
+    check_decode_limits(hdr.width, hdr.height, options) !>
+
+    let out_c: u8 = hdr.depth == 1 ? 1 : (hdr.depth == 3 ? 3 : 4)
+    let img = Image.new(hdr.width, hdr.height, out_c) !>
+    let dst = img.pixels
+    let pos = hdr.data_pos
+
+    if hdr.kind == 1 {
+        // ASCII PBM: 0 = white (255), 1 = black (0)
+        let total = hdr.width * hdr.height
+        let i: uint = 0
+        while i < total {
+            pos = skip_pnm_ws_comments(data, pos)
+            if pos >= data.length : throw .invalid("Truncated PBM pixel data")
+            let ch = data[pos++]
+            if ch == '0' : dst[i] = 255
+            else if ch == '1' : dst[i] = 0
+            else : throw .invalid("Invalid PBM pixel value")
+            i++
+        }
+        return img
+    }
+
+    if hdr.kind == 2 || hdr.kind == 3 {
+        // ASCII PGM / PPM
+        let total = hdr.width * hdr.height * hdr.depth
+        let i: uint = 0
+        while i < total {
+            let parsed = read_pnm_uint(data, pos) !>
+            pos = parsed.next
+            if parsed.value > hdr.maxval : throw .invalid("PNM sample exceeds maxval")
+            dst[i] = scale_pnm_sample(parsed.value, hdr.maxval)
+            i++
+        }
+        return img
+    }
+
+    if hdr.kind == 4 {
+        // Binary PBM: packed 1-bit MSB-first rows, 1 = black (0), 0 = white (255)
+        let row_bytes = (hdr.width + 7) / 8
+        if pos + row_bytes * hdr.height > data.length : throw .invalid("Truncated PBM pixel data")
+        let y: uint = 0
+        while y < hdr.height {
+            let srow = pos + y * row_bytes
+            let drow = y * hdr.width
+            let x: uint = 0
+            while x < hdr.width {
+                let bit = (data[srow + x / 8].to(uint) >> (7 - (x & 7))) & 1
+                dst[drow + x] = bit == 1 ? 0 : 255
+                x++
+            }
+            y++
+        }
+        return img
+    }
+
+    // Binary P5, P6, P7
+    let bps: uint = hdr.maxval < 256 ? 1 : 2
+    let need = hdr.width * hdr.height * hdr.depth * bps
+    if pos + need > data.length : throw .invalid("Truncated PNM pixel data")
+
+    if hdr.depth == 2 {
+        // PAM GRAYSCALE_ALPHA -> 4-channel RGBA
+        let total = hdr.width * hdr.height
+        let i: uint = 0
+        while i < total {
+            let v = read_pnm_bin_sample(data, pos, bps, hdr.maxval)
+            pos += bps
+            let a = read_pnm_bin_sample(data, pos, bps, hdr.maxval)
+            pos += bps
+            let at = i * 4
+            dst[at] = v; dst[at + 1] = v; dst[at + 2] = v; dst[at + 3] = a
+            i++
+        }
+        return img
+    }
+
+    if bps == 1 && hdr.maxval == 255 {
+        mem.copy(data.view(pos, need), dst)
+        return img
+    }
+
+    let total = hdr.width * hdr.height * hdr.depth
+    let i: uint = 0
+    while i < total {
+        dst[i] = read_pnm_bin_sample(data, pos, bps, hdr.maxval)
+        pos += bps
+        i++
+    }
+    return img
+}
+
+fn probe_pnm(data: local &[u8]) ImageInfo !ImageError {
+    let hdr = parse_pnm_header(data) !>
+    let out_c: u8 = hdr.depth == 1 ? 1 : (hdr.depth == 3 ? 3 : 4)
+    return ImageInfo {
+        format: Format.pnm
+        width: hdr.width
+        height: hdr.height
+        channels: out_c
+        has_alpha: out_c == 4
+        orientation: 1
+        animated: false
+        frame_count: 1
+    }
+}
+
+class PnmHeader {
+    kind: u8
+    width: uint
+    height: uint
+    depth: uint
+    maxval: uint
+    data_pos: uint
+}
+
+class PnmUint {
+    value: uint
+    next: uint
+}
+
+fn parse_pnm_header(data: local &[u8]) PnmHeader !ImageError {
+    if data.length < 3 || data[0] != 'P' || data[1] < '1' || data[1] > '7' || !is_pnm_space(data[2]) {
+        throw .invalid("Not a PNM file")
+    }
+    let kind = data[1] - '0'
+    if kind == 7 : return parse_pam_header(data) !>
+
+    let w_tok = read_pnm_uint(data, 2) !>
+    let h_tok = read_pnm_uint(data, w_tok.next) !>
+    let width = w_tok.value
+    let height = h_tok.value
+    if width == 0 || height == 0 : throw .invalid("Empty PNM image")
+
+    let maxval: uint = 1
+    let pos = h_tok.next
+    if kind != 1 && kind != 4 {
+        let m_tok = read_pnm_uint(data, pos) !>
+        maxval = m_tok.value
+        pos = m_tok.next
+        if maxval == 0 || maxval > 65535 : throw .invalid("Invalid PNM maxval")
+    }
+
+    if kind >= 4 {
+        // Binary PNM: exactly one whitespace character separates header and pixel bytes
+        if pos >= data.length || !is_pnm_space(data[pos]) : throw .invalid("Malformed PNM header")
+        pos++
+    }
+
+    let depth: uint = (kind == 3 || kind == 6) ? 3 : 1
+    return PnmHeader { kind: kind, width: width, height: height, depth: depth, maxval: maxval, data_pos: pos }
+}
+
+fn parse_pam_header(data: local &[u8]) PnmHeader !ImageError {
+    let pos: uint = 2
+    let width: uint = 0
+    let height: uint = 0
+    let depth: uint = 0
+    let maxval: uint = 0
+    let seen_end = false
+
+    while pos < data.length {
+        while pos < data.length && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') : pos++
+        if pos >= data.length : break
+        if data[pos] == '#' {
+            while pos < data.length && data[pos] != '\n' : pos++
+            continue
+        }
+        let line_start = pos
+        while pos < data.length && data[pos] != '\n' : pos++
+        let line_end = pos
+        if pos < data.length : pos++
+        if line_end > line_start && data[line_end - 1] == '\r' : line_end--
+        let line = data.view(line_start, line_end - line_start)
+        if mem.equals(line, "ENDHDR") {
+            seen_end = true
+            break
+        }
+        let sp: uint = 0
+        while sp < line.length && line[sp] != ' ' && line[sp] != '\t' : sp++
+        let key = line.view(0, sp)
+        if mem.equals(key, "WIDTH") {
+            width = (read_pnm_uint(line, sp) !>).value
+        } else if mem.equals(key, "HEIGHT") {
+            height = (read_pnm_uint(line, sp) !>).value
+        } else if mem.equals(key, "DEPTH") {
+            depth = (read_pnm_uint(line, sp) !>).value
+        } else if mem.equals(key, "MAXVAL") {
+            maxval = (read_pnm_uint(line, sp) !>).value
+        }
+        // TUPLTYPE is informational; depth determines channel layout
+    }
+
+    if !seen_end : throw .invalid("Missing PAM ENDHDR")
+    if width == 0 || height == 0 : throw .invalid("Empty PAM image")
+    if depth < 1 || depth > 4 : throw .unsupported("PAM depth outside 1..4")
+    if maxval == 0 || maxval > 65535 : throw .invalid("Invalid PAM maxval")
+    return PnmHeader { kind: 7, width: width, height: height, depth: depth, maxval: maxval, data_pos: pos }
+}
+
+fn is_pnm_space(b: u8) bool $inline {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn skip_pnm_ws_comments(data: local &[u8], start: uint) uint {
+    let pos = start
+    while pos < data.length {
+        let b = data[pos]
+        if is_pnm_space(b) {
+            pos++
+        } else if b == '#' {
+            while pos < data.length && data[pos] != '\n' : pos++
+        } else {
+            break
+        }
+    }
+    return pos
+}
+
+fn read_pnm_uint(data: local &[u8], start: uint) PnmUint !ImageError {
+    let pos = skip_pnm_ws_comments(data, start)
+    if pos >= data.length || data[pos] < '0' || data[pos] > '9' : throw .invalid("Expected integer in PNM header")
+    let v: uint = 0
+    while pos < data.length && data[pos] >= '0' && data[pos] <= '9' {
+        let digit = (data[pos] - '0').to(uint)
+        if v > 100000000 : throw .too_large("PNM integer overflow")
+        v = v * 10 + digit
+        pos++
+    }
+    return PnmUint { value: v, next: pos }
+}
+
+fn scale_pnm_sample(v: uint, maxval: uint) u8 $inline {
+    if maxval == 255 : return v.to(u8)
+    if maxval == 65535 : return (v >> 8).to(u8)
+    return ((v * 255 + maxval / 2) / maxval).to(u8)
+}
+
+fn read_pnm_bin_sample(data: local &[u8], pos: uint, bps: uint, maxval: uint) u8 $inline {
+    let raw = bps == 1 ? data[pos].to(uint) : ((data[pos].to(uint) << 8) | data[pos + 1].to(uint))
+    if raw > maxval : raw = maxval
+    return scale_pnm_sample(raw, maxval)
+}
+
+extend Image {
+    /// Encodes the image as binary Netpbm: P5 (PGM) for gray, P6 (PPM) for RGB,
+    /// or P7 (PAM) for RGBA.
+    + fn encode_pnm() String {
+        let out = ByteBuffer.new(this.pixels.length + 64)
+        this.encode_pnm_into(out) ! panic("A ByteBuffer write cannot fail")
+        return out.into_string()
+    }
+
+    /// Streams the image as binary Netpbm (P5/P6/P7) to `out` and returns the bytes written.
+    + fn encode_pnm_into(out: io.Writer) uint !io.IoError {
+        let hdr = ByteBuffer.new(64)
+        if this.channels == 1 {
+            hdr.write("P5\n")
+            hdr.write(this.width.to(String))
+            hdr.write(" ")
+            hdr.write(this.height.to(String))
+            hdr.write("\n255\n")
+        } else if this.channels == 3 {
+            hdr.write("P6\n")
+            hdr.write(this.width.to(String))
+            hdr.write(" ")
+            hdr.write(this.height.to(String))
+            hdr.write("\n255\n")
+        } else {
+            hdr.write("P7\nWIDTH ")
+            hdr.write(this.width.to(String))
+            hdr.write("\nHEIGHT ")
+            hdr.write(this.height.to(String))
+            hdr.write("\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+        }
+        let written = write_all(out, hdr) !>
+        written += write_all(out, this.pixels) !>
+        return written
+    }
+}

@@ -1,0 +1,309 @@
+use valk.io
+use valk.mem
+
+// Truevision TGA: uncompressed and RLE-compressed (types 1, 2, 3, 9, 10, 11),
+// 8/15/16/24/32-bit, color-mapped, grayscale, RGB and RGBA.
+
+value TGA_FOOTER ("TRUEVISION-XFILE.\x00")
+
+/// Whether `data` appears to be a valid TGA image.
++ fn is_tga(data: local &[u8]) bool {
+    if data.length < 18 : return false
+    let id_len = data[0].to(uint)
+    let cmap_type = data[1]
+    let img_type = data[2]
+    let cmap_len = read_u16_le(data, 5)
+    let cmap_bits = data[7]
+    let width = read_u16_le(data, 12)
+    let height = read_u16_le(data, 14)
+    let bpp = data[16]
+    let desc = data[17]
+    if cmap_type > 1 : return false
+    if (desc & 0xc0) != 0 : return false
+    if width == 0 || height == 0 : return false
+    if !tga_valid_type_bpp(img_type, cmap_type, bpp, cmap_len, cmap_bits) : return false
+    let cmap_bytes = cmap_type == 1 ? cmap_len * ((cmap_bits.to(uint) + 7) / 8) : 0
+    if 18 + id_len + cmap_bytes > data.length : return false
+    // TGA 2.0 footer makes detection unambiguous
+    if data.length >= 44 && mem.equals(data.view(data.length - 18, 18), TGA_FOOTER) : return true
+    // Without v2 footer, accept only uncompressed files whose byte length covers all pixels
+    if img_type <= 3 {
+        let px_bytes = ((bpp.to(uint) + 7) / 8) * width * height
+        return 18 + id_len + cmap_bytes + px_bytes <= data.length
+    }
+    return false
+}
+
+/// Decodes a Truevision TGA image (uncompressed or RLE, 8/15/16/24/32-bit).
++ fn decode_tga(data: local &[u8]) Image !ImageError {
+    return decode_tga_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes a Truevision TGA image like `decode_tga`, enforcing `options`.
++ fn decode_tga_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    if data.length < 18 : throw .invalid("Truncated TGA header")
+    let id_len = data[0].to(uint)
+    let cmap_type = data[1]
+    let img_type = data[2]
+    let cmap_first = read_u16_le(data, 3)
+    let cmap_len = read_u16_le(data, 5)
+    let cmap_bits = data[7]
+    let width = read_u16_le(data, 12)
+    let height = read_u16_le(data, 14)
+    let bpp = data[16]
+    let desc = data[17]
+    if cmap_type > 1 : throw .invalid("Invalid TGA color map type")
+    if width == 0 || height == 0 : throw .invalid("Empty TGA image")
+    if !tga_valid_type_bpp(img_type, cmap_type, bpp, cmap_len, cmap_bits) : throw .unsupported("Unsupported TGA image type or bit depth")
+    check_decode_limits(width, height, options) !>
+
+    let cmap_entry_bytes = cmap_type == 1 ? (cmap_bits.to(uint) + 7) / 8 : 0
+    let cmap_bytes = cmap_type == 1 ? cmap_len * cmap_entry_bytes : 0
+    let cmap_start = 18 + id_len
+    let pos = cmap_start + cmap_bytes
+    if pos > data.length : throw .invalid("Truncated TGA header or color map")
+
+    let is_rle = img_type >= 9
+    let base_type = is_rle ? img_type - 8 : img_type
+    let px_bytes = (bpp.to(uint) + 7) / 8
+    let total = width * height
+    if !is_rle && pos + total * px_bytes > data.length : throw .invalid("Truncated TGA pixel data")
+    if is_rle && total > (data.length - pos) * 128 : throw .invalid("Truncated TGA RLE pixel data")
+
+    let alpha_bits = (desc & 0x0f).to(uint)
+    let rtl = (desc & 0x10) != 0
+    let top_down = (desc & 0x20) != 0
+
+    let src_bpp = base_type == 1 ? cmap_bits : bpp
+    let out_c: u8 = base_type == 3 ? 1 : ((src_bpp == 32 || (src_bpp == 16 && alpha_bits == 1)) ? 4 : 3)
+    let img = Image.new(width, height, out_c) !>
+    let dst = img.pixels
+    let c = out_c.to(uint)
+
+    // Decode into linear order, then map each pixel to (x, y) according to origin flags
+    let px: uint = 0
+    let rle_count: uint = 0
+    let rle_is_run = false
+    let run_px: [u8 x 4] = { 0... }
+
+    while px < total {
+        let cur: [u8 x 4] = { 0... }
+        if is_rle {
+            if rle_count == 0 {
+                if pos >= data.length : throw .invalid("Truncated TGA RLE packet")
+                let hdr = data[pos++]
+                rle_is_run = (hdr & 0x80) != 0
+                rle_count = (hdr & 0x7f).to(uint) + 1
+                if rle_is_run {
+                    if pos + px_bytes > data.length : throw .invalid("Truncated TGA RLE pixel")
+                    tga_read_pixel(data, pos, base_type, bpp, cmap_start, cmap_first, cmap_len, cmap_bits, cmap_entry_bytes, out_c, run_px) !>
+                    pos += px_bytes
+                }
+            }
+            if rle_is_run {
+                cur[0] = run_px[0]; cur[1] = run_px[1]; cur[2] = run_px[2]; cur[3] = run_px[3]
+            } else {
+                if pos + px_bytes > data.length : throw .invalid("Truncated TGA RLE raw pixel")
+                tga_read_pixel(data, pos, base_type, bpp, cmap_start, cmap_first, cmap_len, cmap_bits, cmap_entry_bytes, out_c, cur) !>
+                pos += px_bytes
+            }
+            rle_count--
+        } else {
+            tga_read_pixel(data, pos, base_type, bpp, cmap_start, cmap_first, cmap_len, cmap_bits, cmap_entry_bytes, out_c, cur) !>
+            pos += px_bytes
+        }
+        let x0 = px % width
+        let y0 = px / width
+        let dx = rtl ? width - 1 - x0 : x0
+        let dy = top_down ? y0 : height - 1 - y0
+        let at = (dy * width + dx) * c
+        let k: uint = 0
+        while k < c {
+            dst[at + k] = cur[k]
+            k++
+        }
+        px++
+    }
+    return img
+}
+
+fn probe_tga(data: local &[u8]) ImageInfo !ImageError {
+    if data.length < 18 : throw .invalid("Truncated TGA header")
+    let cmap_type = data[1]
+    let img_type = data[2]
+    let cmap_len = read_u16_le(data, 5)
+    let cmap_bits = data[7]
+    let width = read_u16_le(data, 12)
+    let height = read_u16_le(data, 14)
+    let bpp = data[16]
+    let desc = data[17]
+    if cmap_type > 1 || width == 0 || height == 0 : throw .invalid("Invalid TGA header")
+    if !tga_valid_type_bpp(img_type, cmap_type, bpp, cmap_len, cmap_bits) : throw .unsupported("Unsupported TGA format")
+    let base_type = img_type >= 9 ? img_type - 8 : img_type
+    let src_bpp = base_type == 1 ? cmap_bits : bpp
+    let alpha_bits = (desc & 0x0f).to(uint)
+    let out_c: u8 = base_type == 3 ? 1 : ((src_bpp == 32 || (src_bpp == 16 && alpha_bits == 1)) ? 4 : 3)
+    return ImageInfo {
+        format: Format.tga
+        width: width
+        height: height
+        channels: out_c
+        has_alpha: out_c == 4
+        orientation: 1
+        animated: false
+        frame_count: 1
+    }
+}
+
+fn tga_valid_type_bpp(img_type: u8, cmap_type: u8, bpp: u8, cmap_len: uint, cmap_bits: u8) bool {
+    let base = img_type >= 9 ? img_type - 8 : img_type
+    if img_type != 1 && img_type != 2 && img_type != 3 && img_type != 9 && img_type != 10 && img_type != 11 : return false
+    if base == 1 {
+        if cmap_type != 1 || cmap_len == 0 : return false
+        if bpp != 8 && bpp != 16 : return false
+        return cmap_bits == 15 || cmap_bits == 16 || cmap_bits == 24 || cmap_bits == 32
+    }
+    if cmap_type == 0 && (cmap_len != 0 || cmap_bits != 0) : return false
+    if base == 3 : return bpp == 8
+    return bpp == 15 || bpp == 16 || bpp == 24 || bpp == 32
+}
+
+fn tga_read_pixel(data: local &[u8], pos: uint, base_type: u8, bpp: u8, cmap_start: uint, cmap_first: uint, cmap_len: uint, cmap_bits: u8, cmap_entry_bytes: uint, out_c: u8, out: local mut &[u8]) !ImageError {
+    if base_type == 3 {
+        out[0] = data[pos]
+        return
+    }
+    let at = pos
+    let src_bpp = bpp
+    if base_type == 1 {
+        let idx = bpp == 8 ? data[pos].to(uint) : read_u16_le(data, pos)
+        if idx < cmap_first || idx - cmap_first >= cmap_len : throw .invalid("TGA palette index out of range")
+        at = cmap_start + (idx - cmap_first) * cmap_entry_bytes
+        src_bpp = cmap_bits
+    }
+    if src_bpp == 24 {
+        out[0] = data[at + 2]
+        out[1] = data[at + 1]
+        out[2] = data[at]
+        out[3] = 255
+    } else if src_bpp == 32 {
+        out[0] = data[at + 2]
+        out[1] = data[at + 1]
+        out[2] = data[at]
+        out[3] = data[at + 3]
+    } else {
+        // 15 or 16-bit ARRRRRGGGGGBBBBB
+        let v = read_u16_le(data, at)
+        out[0] = (((v >> 10) & 31) * 255 / 31).to(u8)
+        out[1] = (((v >> 5) & 31) * 255 / 31).to(u8)
+        out[2] = ((v & 31) * 255 / 31).to(u8)
+        out[3] = out_c == 4 ? ((v & 0x8000) != 0 ? 255 : 0) : 255
+    }
+}
+
+fn read_u16_le(data: local &[u8], at: uint) uint $inline {
+    return data[at].to(uint) | (data[at + 1].to(uint) << 8)
+}
+
+extend Image {
+    /// Encodes the image as a Truevision TGA file (with RLE compression by default).
+    ///
+    /// Throws `range` when a side exceeds 65535 pixels, the format's limit.
+    + fn encode_tga(rle: bool (true)) String !ImageError {
+        let out = ByteBuffer.new(this.pixels.length + 64)
+        this.encode_tga_into(out, rle) !>
+        return out.into_string()
+    }
+
+    /// Streams the image as a Truevision TGA file to `out` and returns the bytes written.
+    + fn encode_tga_into(out: io.Writer, rle: bool (true)) uint !ImageError {
+        if this.width > 65535 || this.height > 65535 : throw .range("TGA images are limited to 65535 pixels per side")
+        let s = StreamBuf.new(out, 8192)
+        let c = this.channels.to(uint)
+        let img_type: u8 = c == 1 ? (rle ? 11 : 3) : (rle ? 10 : 2)
+        let bpp: u8 = c == 1 ? 8 : (c == 3 ? 24 : 32)
+        // Top-left origin (bit 5), plus 8 alpha bits for RGBA
+        let desc: u8 = c == 4 ? 0x28 : 0x20
+
+        let hdr: [u8 x 18] = { 0... }
+        hdr[2] = img_type
+        hdr[12] = (this.width & 0xff).to(u8)
+        hdr[13] = ((this.width >> 8) & 0xff).to(u8)
+        hdr[14] = (this.height & 0xff).to(u8)
+        hdr[15] = ((this.height >> 8) & 0xff).to(u8)
+        hdr[16] = bpp
+        hdr[17] = desc
+        s.write(hdr) ! throw .invalid("Write failed: " + E.to_string())
+
+        let pixels = this.pixels
+        let y: uint = 0
+        while y < this.height {
+            let row = y * this.stride
+            if !rle {
+                let x: uint = 0
+                while x < this.width {
+                    tga_write_pixel(s, pixels, row + x * c, c) ! throw .invalid("Write failed: " + E.to_string())
+                    x++
+                }
+            } else {
+                let x: uint = 0
+                while x < this.width {
+                    // Check for a run of identical pixels (at least 2)
+                    let run: uint = 1
+                    while x + run < this.width && run < 128 && tga_pixels_equal(pixels, row + x * c, row + (x + run) * c, c) {
+                        run++
+                    }
+                    if run >= 2 {
+                        s.write_byte((0x80 | (run - 1)).to(u8)) ! throw .invalid("Write failed: " + E.to_string())
+                        tga_write_pixel(s, pixels, row + x * c, c) ! throw .invalid("Write failed: " + E.to_string())
+                        x += run
+                    } else {
+                        let raw: uint = 1
+                        while x + raw < this.width && raw < 128 {
+                            if x + raw + 1 < this.width && tga_pixels_equal(pixels, row + (x + raw) * c, row + (x + raw + 1) * c, c) : break
+                            raw++
+                        }
+                        s.write_byte((raw - 1).to(u8)) ! throw .invalid("Write failed: " + E.to_string())
+                        let k: uint = 0
+                        while k < raw {
+                            tga_write_pixel(s, pixels, row + (x + k) * c, c) ! throw .invalid("Write failed: " + E.to_string())
+                            k++
+                        }
+                        x += raw
+                    }
+                }
+            }
+            y++
+        }
+
+        // TGA 2.0 footer: extension offset (0), dev offset (0), signature
+        s.write("\x00\x00\x00\x00\x00\x00\x00\x00") ! throw .invalid("Write failed: " + E.to_string())
+        s.write(TGA_FOOTER) ! throw .invalid("Write failed: " + E.to_string())
+        s.flush() ! throw .invalid("Write failed: " + E.to_string())
+        return s.written
+    }
+}
+
+fn tga_pixels_equal(pixels: local &[u8], a: uint, b: uint, c: uint) bool $inline {
+    let k: uint = 0
+    while k < c {
+        if pixels[a + k] != pixels[b + k] : return false
+        k++
+    }
+    return true
+}
+
+fn tga_write_pixel(s: StreamBuf, pixels: local &[u8], at: uint, c: uint) !io.IoError {
+    if c == 1 {
+        s.write_byte(pixels[at]) !>
+    } else if c == 3 {
+        s.write_byte(pixels[at + 2]) !>
+        s.write_byte(pixels[at + 1]) !>
+        s.write_byte(pixels[at]) !>
+    } else {
+        s.write_byte(pixels[at + 2]) !>
+        s.write_byte(pixels[at + 1]) !>
+        s.write_byte(pixels[at]) !>
+        s.write_byte(pixels[at + 3]) !>
+    }
+}

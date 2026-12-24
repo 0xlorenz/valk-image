@@ -1,0 +1,781 @@
+use valk.math
+use valk.mem
+
+extend Image {
+    /// Returns a copy desaturated to Rec. 601 luminance while keeping the channel count and alpha.
+    + fn grayscale() SELF {
+        let out = this.clone()
+        out.grayscale_in_place()
+        return out
+    }
+
+    /// Desaturates RGB channels to Rec. 601 luminance in place without allocating.
+    /// Preserves alpha on RGBA; no-op on 1-channel images.
+    + fn grayscale_in_place() {
+        if this.channels == 1 : return
+        let c = this.channels.to(uint)
+        let pixels = this.pixels
+        let i: uint = 0
+        while i < pixels.length {
+            let r = pixels[i].to(uint)
+            let g = pixels[i + 1].to(uint)
+            let b = pixels[i + 2].to(uint)
+            let l = ((r * 299 + g * 587 + b * 114 + 500) / 1000).to(u8)
+            pixels[i] = l
+            pixels[i + 1] = l
+            pixels[i + 2] = l
+            i += c
+        }
+    }
+
+    /// Returns a copy with color channels inverted (`255 - v`). Alpha is preserved.
+    + fn invert() SELF {
+        let out = this.clone()
+        out.invert_in_place()
+        return out
+    }
+
+    /// Inverts color channels in place without allocating. Alpha is preserved.
+    + fn invert_in_place() {
+        let pixels = this.pixels
+        if this.channels == 4 {
+            let i: uint = 0
+            while i < pixels.length {
+                pixels[i] = 255 - pixels[i]
+                pixels[i + 1] = 255 - pixels[i + 1]
+                pixels[i + 2] = 255 - pixels[i + 2]
+                i += 4
+            }
+            return
+        }
+        let i: uint = 0
+        while i < pixels.length {
+            pixels[i] = 255 - pixels[i]
+            i++
+        }
+    }
+
+    /// Returns a copy with `delta` (`-255..255`) added to each color channel. Alpha is preserved.
+    + fn brightness(delta: int) SELF {
+        let out = this.clone()
+        out.brightness_in_place(delta)
+        return out
+    }
+
+    /// Adds `delta` (`-255..255`) to each color channel in place without allocating. Alpha is preserved.
+    + fn brightness_in_place(delta: int) {
+        if delta == 0 : return
+        let lut: [u8 x 256] = { 0... }
+        let i: int = 0
+        while i < 256 {
+            lut[i.to(uint)] = clamp_pixel(i + delta)
+            i++
+        }
+        apply_lut_in_place(this, lut)
+    }
+
+    /// Returns a copy with contrast scaled by `factor` around mid-gray (`1.0` is unchanged).
+    /// Alpha is preserved.
+    + fn contrast(factor: float) SELF {
+        let out = this.clone()
+        out.contrast_in_place(factor)
+        return out
+    }
+
+    /// Scales contrast by `factor` around mid-gray in place without allocating. Alpha is preserved.
+    + fn contrast_in_place(factor: float) {
+        if factor == 1.0 : return
+        let lut: [u8 x 256] = { 0... }
+        let i: uint = 0
+        while i < 256 {
+            lut[i] = clamp_byte((i.to(float) - 128.0) * factor + 128.0)
+            i++
+        }
+        apply_lut_in_place(this, lut)
+    }
+
+    /// Returns a copy with gamma correction (`255 * (v / 255) ^ (1 / value)`).
+    /// Values `<= 0` leave the image unchanged. Alpha is preserved.
+    + fn gamma(value: float) SELF {
+        let out = this.clone()
+        out.gamma_in_place(value)
+        return out
+    }
+
+    /// Applies gamma correction in place without allocating. Values `<= 0` are a no-op.
+    /// Alpha is preserved.
+    + fn gamma_in_place(value: float) {
+        if value <= 0.0 || value == 1.0 : return
+        let inv = 1.0 / value
+        let lut: [u8 x 256] = { 0... }
+        let i: uint = 0
+        while i < 256 {
+            lut[i] = clamp_byte(255.0 * math.pow(i.to(float) / 255.0, inv))
+            i++
+        }
+        apply_lut_in_place(this, lut)
+    }
+
+    /// Returns a copy binarized by luminance against `cutoff`: pixels `>= cutoff` become 255,
+    /// others become 0. Alpha is preserved.
+    + fn threshold(cutoff: u8 (128)) SELF {
+        let out = this.clone()
+        out.threshold_in_place(cutoff)
+        return out
+    }
+
+    /// Binarizes pixels by luminance against `cutoff` in place without allocating.
+    /// Alpha is preserved.
+    + fn threshold_in_place(cutoff: u8 (128)) {
+        let c = this.channels.to(uint)
+        let cut = cutoff.to(uint)
+        let pixels = this.pixels
+        if c == 1 {
+            let i: uint = 0
+            while i < pixels.length {
+                pixels[i] = pixels[i].to(uint) >= cut ? 255 : 0
+                i++
+            }
+            return
+        }
+        let i: uint = 0
+        while i < pixels.length {
+            let l = (pixels[i].to(uint) * 299 + pixels[i + 1].to(uint) * 587 + pixels[i + 2].to(uint) * 114 + 500) / 1000
+            let v: u8 = l >= cut ? 255 : 0
+            pixels[i] = v
+            pixels[i + 1] = v
+            pixels[i + 2] = v
+            i += c
+        }
+    }
+
+    /// Returns a sepia-toned copy blended by `amount` (`0.0..1.0`). Alpha is preserved.
+    + fn sepia(amount: float (1.0)) SELF {
+        let out = this.clone()
+        out.sepia_in_place(amount)
+        return out
+    }
+
+    /// Applies a sepia tone blended by `amount` (`0.0..1.0`) in place without allocating.
+    /// Alpha is preserved; no-op on 1-channel images.
+    + fn sepia_in_place(amount: float (1.0)) {
+        if this.channels == 1 || amount <= 0.0 : return
+        let t = amount > 1.0 ? 1.0 : amount
+        let u = 1.0 - t
+        let m00 = math.round((u + 0.393 * t) * 1024.0).to(int)
+        let m01 = math.round((0.769 * t) * 1024.0).to(int)
+        let m02 = math.round((0.189 * t) * 1024.0).to(int)
+        let m10 = math.round((0.349 * t) * 1024.0).to(int)
+        let m11 = math.round((u + 0.686 * t) * 1024.0).to(int)
+        let m12 = math.round((0.168 * t) * 1024.0).to(int)
+        let m20 = math.round((0.272 * t) * 1024.0).to(int)
+        let m21 = math.round((0.534 * t) * 1024.0).to(int)
+        let m22 = math.round((u + 0.131 * t) * 1024.0).to(int)
+        apply_rgb_matrix_in_place(this, m00, m01, m02, m10, m11, m12, m20, m21, m22)
+    }
+
+    /// Returns a copy with color saturation scaled by `factor` (`0.0` = grayscale, `1.0` = unchanged).
+    /// Alpha is preserved.
+    + fn saturate(factor: float) SELF {
+        let out = this.clone()
+        out.saturate_in_place(factor)
+        return out
+    }
+
+    /// Scales color saturation by `factor` in place without allocating.
+    /// Alpha is preserved; no-op on 1-channel images.
+    + fn saturate_in_place(factor: float) {
+        if this.channels == 1 || factor == 1.0 : return
+        let s = factor < 0.0 ? 0.0 : factor
+        let inv = 1.0 - s
+        let rw = 0.299 * inv
+        let gw = 0.587 * inv
+        let bw = 0.114 * inv
+        let m00 = math.round((rw + s) * 1024.0).to(int)
+        let m01 = math.round(gw * 1024.0).to(int)
+        let m02 = math.round(bw * 1024.0).to(int)
+        let m10 = math.round(rw * 1024.0).to(int)
+        let m11 = math.round((gw + s) * 1024.0).to(int)
+        let m12 = math.round(bw * 1024.0).to(int)
+        let m20 = math.round(rw * 1024.0).to(int)
+        let m21 = math.round(gw * 1024.0).to(int)
+        let m22 = math.round((bw + s) * 1024.0).to(int)
+        apply_rgb_matrix_in_place(this, m00, m01, m02, m10, m11, m12, m20, m21, m22)
+    }
+
+    /// Returns a copy with hue rotated by `degrees`. Alpha is preserved.
+    + fn hue_rotate(degrees: float) SELF {
+        let out = this.clone()
+        out.hue_rotate_in_place(degrees)
+        return out
+    }
+
+    /// Rotates hue by `degrees` in place without allocating.
+    /// Alpha is preserved; no-op on 1-channel images.
+    + fn hue_rotate_in_place(degrees: float) {
+        if this.channels == 1 : return
+        let rad = degrees * PI / 180.0
+        let c = math.cos(rad)
+        let s = math.sin(rad)
+        // W3C luminance-preserving hue rotation matrix
+        let m00 = math.round((0.213 + c * 0.787 - s * 0.213) * 1024.0).to(int)
+        let m01 = math.round((0.715 - c * 0.715 - s * 0.715) * 1024.0).to(int)
+        let m02 = math.round((0.072 - c * 0.072 + s * 0.928) * 1024.0).to(int)
+        let m10 = math.round((0.213 - c * 0.213 + s * 0.143) * 1024.0).to(int)
+        let m11 = math.round((0.715 + c * 0.285 + s * 0.140) * 1024.0).to(int)
+        let m12 = math.round((0.072 - c * 0.072 - s * 0.283) * 1024.0).to(int)
+        let m20 = math.round((0.213 - c * 0.213 - s * 0.787) * 1024.0).to(int)
+        let m21 = math.round((0.715 - c * 0.715 + s * 0.715) * 1024.0).to(int)
+        let m22 = math.round((0.072 + c * 0.928 + s * 0.072) * 1024.0).to(int)
+        apply_rgb_matrix_in_place(this, m00, m01, m02, m10, m11, m12, m20, m21, m22)
+    }
+
+    /// Returns a copy blurred with a fast separable O(W * H) box filter of `radius` pixels.
+    ///
+    /// RGBA images are blurred with premultiplied alpha so transparent edges do not bleed.
+    + fn blur_box(radius: uint) SELF {
+        let out = SELF.new(this.width, this.height, this.channels) !!
+        this.blur_box_into(radius, out) !!
+        return out
+    }
+
+    /// Blurs this image into `dst` (matching dimensions and channels) with a fast separable
+    /// O(W * H) box filter of `radius` pixels.
+    + fn blur_box_into(radius: uint, dst: Image) !ImageError {
+        if dst.width != this.width || dst.height != this.height || dst.channels != this.channels {
+            throw .range("Destination image dimensions or channels do not match")
+        }
+        if radius == 0 {
+            mem.copy(this.pixels, dst.pixels)
+            return
+        }
+        if this.channels == 4 {
+            box_blur_rgba(this.pixels, dst.pixels, this.width, this.height, radius)
+        } else {
+            box_blur_plain(this.pixels, dst.pixels, this.width, this.height, this.channels.to(uint), radius)
+        }
+    }
+
+    /// Returns a copy blurred with a separable Gaussian filter of standard deviation `sigma`.
+    ///
+    /// RGBA images are blurred with premultiplied alpha so transparent edges do not bleed.
+    /// Values `<= 0` return a copy unchanged.
+    + fn blur(sigma: float) SELF {
+        let out = SELF.new(this.width, this.height, this.channels) !!
+        this.blur_into(sigma, out) !!
+        return out
+    }
+
+    /// Blurs this image into `dst` (matching dimensions and channels) with a separable Gaussian
+    /// filter of standard deviation `sigma`.
+    + fn blur_into(sigma: float, dst: Image) !ImageError {
+        if dst.width != this.width || dst.height != this.height || dst.channels != this.channels {
+            throw .range("Destination image dimensions or channels do not match")
+        }
+        if sigma <= 0.0 {
+            mem.copy(this.pixels, dst.pixels)
+            return
+        }
+        let radius = math.ceil(sigma * 3.0).to(uint)
+        if radius == 0 : radius = 1
+        let kernel = gaussian_kernel(sigma, radius)
+        if this.channels == 4 {
+            gaussian_blur_rgba(this.pixels, dst.pixels, this.width, this.height, kernel, radius)
+        } else {
+            gaussian_blur_plain(this.pixels, dst.pixels, this.width, this.height, this.channels.to(uint), kernel, radius)
+        }
+    }
+
+    /// Returns a sharpened copy using an unsharp mask (`orig + amount * (orig - blurred)`).
+    ///
+    /// Differences smaller than `threshold` are left untouched to avoid amplifying noise.
+    /// Alpha is preserved on RGBA images.
+    + fn sharpen(amount: float (1.0), sigma: float (1.0), threshold: u8 (0)) SELF {
+        if amount <= 0.0 || sigma <= 0.0 : return this.clone()
+        let blurred = this.blur(sigma)
+        let out = SELF.new(this.width, this.height, this.channels) !!
+        let src = this.pixels
+        let blur_p = blurred.pixels
+        let dst = out.pixels
+        let c = this.channels.to(uint)
+        let color_c = c == 4 ? 3 : c
+        let thresh = threshold.to(int)
+        let count = this.width * this.height
+        let i: uint = 0
+        while i < count {
+            let base = i * c
+            let k: uint = 0
+            while k < color_c {
+                let orig = src[base + k].to(int)
+                let diff = orig - blur_p[base + k].to(int)
+                let ad = diff < 0 ? 0 - diff : diff
+                if ad >= thresh {
+                    dst[base + k] = clamp_byte(orig.to(float) + amount * diff.to(float))
+                } else {
+                    dst[base + k] = src[base + k]
+                }
+                k++
+            }
+            if c == 4 : dst[base + 3] = src[base + 3]
+            i++
+        }
+        return out
+    }
+
+    /// Returns a copy convolved with the `kernel_w` by `kernel_h` 2D `kernel` (row-major).
+    ///
+    /// Edge pixels are clamped. Alpha is preserved on RGBA images. Throws `range` when
+    /// `kernel_w` or `kernel_h` is 0 or `kernel.length != kernel_w * kernel_h`.
+    + fn convolve(kernel: local &[float], kernel_w: uint, kernel_h: uint) SELF !ImageError {
+        if kernel_w == 0 || kernel_h == 0 || kernel.length != kernel_w * kernel_h {
+            throw .range("Convolution kernel size does not match kernel_w * kernel_h")
+        }
+        let out = SELF.new(this.width, this.height, this.channels) !!
+        let c = this.channels.to(uint)
+        let color_c = c == 4 ? 3 : c
+        let w = this.width.to(int)
+        let h = this.height.to(int)
+        let cx = (kernel_w / 2).to(int)
+        let cy = (kernel_h / 2).to(int)
+        let src = this.pixels
+        let dst = out.pixels
+        let sums: [float x 3] = { 0.0... }
+        let y: int = 0
+        while y < h {
+            let x: int = 0
+            while x < w {
+                let k: uint = 0
+                while k < color_c : sums[k++] = 0.0
+                let ky: uint = 0
+                while ky < kernel_h {
+                    let sy = y + ky.to(int) - cy
+                    if sy < 0 : sy = 0
+                    else if sy >= h : sy = h - 1
+                    let srow = sy.to(uint) * this.stride
+                    let krow = ky * kernel_w
+                    let kx: uint = 0
+                    while kx < kernel_w {
+                        let weight = kernel[krow + kx]
+                        if weight != 0.0 {
+                            let sx = x + kx.to(int) - cx
+                            if sx < 0 : sx = 0
+                            else if sx >= w : sx = w - 1
+                            let at = srow + sx.to(uint) * c
+                            k = 0
+                            while k < color_c {
+                                sums[k] += src[at + k].to(float) * weight
+                                k++
+                            }
+                        }
+                        kx++
+                    }
+                    ky++
+                }
+                let to = (y.to(uint) * this.width + x.to(uint)) * c
+                k = 0
+                while k < color_c {
+                    dst[to + k] = clamp_byte(sums[k])
+                    k++
+                }
+                if c == 4 : dst[to + 3] = src[to + 3]
+                x++
+            }
+            y++
+        }
+        return out
+    }
+}
+
+fn apply_lut_in_place(img: Image, lut: local &[u8]) {
+    let pixels = img.pixels
+    if img.channels == 4 {
+        let i: uint = 0
+        while i < pixels.length {
+            pixels[i] = lut[pixels[i].to(uint)]
+            pixels[i + 1] = lut[pixels[i + 1].to(uint)]
+            pixels[i + 2] = lut[pixels[i + 2].to(uint)]
+            i += 4
+        }
+        return
+    }
+    let i: uint = 0
+    while i < pixels.length {
+        pixels[i] = lut[pixels[i].to(uint)]
+        i++
+    }
+}
+
+fn apply_rgb_matrix_in_place(img: Image, m00: int, m01: int, m02: int, m10: int, m11: int, m12: int, m20: int, m21: int, m22: int) {
+    let c = img.channels.to(uint)
+    let pixels = img.pixels
+    let i: uint = 0
+    while i < pixels.length {
+        let r = pixels[i].to(int)
+        let g = pixels[i + 1].to(int)
+        let b = pixels[i + 2].to(int)
+        pixels[i] = clamp_pixel((r * m00 + g * m01 + b * m02 + 512) >> 10)
+        pixels[i + 1] = clamp_pixel((r * m10 + g * m11 + b * m12 + 512) >> 10)
+        pixels[i + 2] = clamp_pixel((r * m20 + g * m21 + b * m22 + 512) >> 10)
+        i += c
+    }
+}
+
+fn gaussian_kernel(sigma: float, radius: uint) mut &[float] {
+    let size = radius * 2 + 1
+    let kernel = [float]{ 0.0 x size }
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma)
+    let sum = 0.0
+    let i: uint = 0
+    while i < size {
+        let d = i.to(int) - radius.to(int)
+        let w = math.exp(0.0 - (d * d).to(float) * inv2s2)
+        kernel[i] = w
+        sum += w
+        i++
+    }
+    i = 0
+    while i < size {
+        kernel[i] = kernel[i] / sum
+        i++
+    }
+    return kernel
+}
+
+fn box_blur_plain(src: local &[u8], dst: local mut &[u8], width: uint, height: uint, c: uint, radius: uint) {
+    let stride = width * c
+    let mid = [u8]{ 0 x stride * height }
+    let win = radius * 2 + 1
+    let half = win / 2
+    let sums: [uint x 3] = { 0... }
+
+    // Horizontal pass
+    let y: uint = 0
+    while y < height {
+        let row = y * stride
+        let k: uint = 0
+        while k < c : sums[k++] = 0
+        // Initial window around x = 0: radius+1 copies of pixel 0, plus 1..radius
+        k = 0
+        while k < c {
+            sums[k] = src[row + k].to(uint) * (radius + 1)
+            k++
+        }
+        let d: uint = 1
+        while d <= radius {
+            let sx = d < width ? d : width - 1
+            let at = row + sx * c
+            k = 0
+            while k < c {
+                sums[k] += src[at + k].to(uint)
+                k++
+            }
+            d++
+        }
+        let x: uint = 0
+        while x < width {
+            let to = row + x * c
+            k = 0
+            while k < c {
+                mid[to + k] = ((sums[k] + half) / win).to(u8)
+                k++
+            }
+            let rem_x: uint = x > radius ? x - radius : 0
+            let add_x: uint = x + radius + 1 < width ? x + radius + 1 : width - 1
+            let rem_at = row + rem_x * c
+            let add_at = row + add_x * c
+            k = 0
+            while k < c {
+                sums[k] = sums[k] + src[add_at + k].to(uint) - src[rem_at + k].to(uint)
+                k++
+            }
+            x++
+        }
+        y++
+    }
+
+    // Vertical pass (row-by-row for sequential memory access)
+    let col_sums = [uint]{ 0 x stride }
+    let i: uint = 0
+    while i < stride {
+        col_sums[i] = mid[i].to(uint) * (radius + 1)
+        i++
+    }
+    let d: uint = 1
+    while d <= radius {
+        let sy = d < height ? d : height - 1
+        let srow = sy * stride
+        i = 0
+        while i < stride {
+            col_sums[i] += mid[srow + i].to(uint)
+            i++
+        }
+        d++
+    }
+    y = 0
+    while y < height {
+        let drow = y * stride
+        i = 0
+        while i < stride {
+            dst[drow + i] = ((col_sums[i] + half) / win).to(u8)
+            i++
+        }
+        let rem_y: uint = y > radius ? y - radius : 0
+        let add_y: uint = y + radius + 1 < height ? y + radius + 1 : height - 1
+        let rem_row = rem_y * stride
+        let add_row = add_y * stride
+        i = 0
+        while i < stride {
+            col_sums[i] = col_sums[i] + mid[add_row + i].to(uint) - mid[rem_row + i].to(uint)
+            i++
+        }
+        y++
+    }
+}
+
+fn box_blur_rgba(src: local &[u8], dst: local mut &[u8], width: uint, height: uint, radius: uint) {
+    let stride = width * 4
+    // Premultiplied intermediate: r*a, g*a, b*a, a*255 (max 65025)
+    let mid = [u16]{ 0 x stride * height }
+    let win = radius * 2 + 1
+    let half = win / 2
+
+    let y: uint = 0
+    while y < height {
+        let row = y * stride
+        let a0 = src[row + 3].to(uint)
+        let sr = src[row].to(uint) * a0 * (radius + 1)
+        let sg = src[row + 1].to(uint) * a0 * (radius + 1)
+        let sb = src[row + 2].to(uint) * a0 * (radius + 1)
+        let sa = a0 * 255 * (radius + 1)
+        let d: uint = 1
+        while d <= radius {
+            let sx = d < width ? d : width - 1
+            let at = row + sx * 4
+            let a = src[at + 3].to(uint)
+            sr += src[at].to(uint) * a
+            sg += src[at + 1].to(uint) * a
+            sb += src[at + 2].to(uint) * a
+            sa += a * 255
+            d++
+        }
+        let x: uint = 0
+        while x < width {
+            let to = row + x * 4
+            mid[to] = ((sr + half) / win).to(u16)
+            mid[to + 1] = ((sg + half) / win).to(u16)
+            mid[to + 2] = ((sb + half) / win).to(u16)
+            mid[to + 3] = ((sa + half) / win).to(u16)
+            let rem_x: uint = x > radius ? x - radius : 0
+            let add_x: uint = x + radius + 1 < width ? x + radius + 1 : width - 1
+            let rat = row + rem_x * 4
+            let aat = row + add_x * 4
+            let ra = src[rat + 3].to(uint)
+            let aa = src[aat + 3].to(uint)
+            sr = sr + src[aat].to(uint) * aa - src[rat].to(uint) * ra
+            sg = sg + src[aat + 1].to(uint) * aa - src[rat + 1].to(uint) * ra
+            sb = sb + src[aat + 2].to(uint) * aa - src[rat + 2].to(uint) * ra
+            sa = sa + aa * 255 - ra * 255
+            x++
+        }
+        y++
+    }
+
+    let col_sums = [uint]{ 0 x stride }
+    let i: uint = 0
+    while i < stride {
+        col_sums[i] = mid[i].to(uint) * (radius + 1)
+        i++
+    }
+    let d: uint = 1
+    while d <= radius {
+        let sy = d < height ? d : height - 1
+        let srow = sy * stride
+        i = 0
+        while i < stride {
+            col_sums[i] += mid[srow + i].to(uint)
+            i++
+        }
+        d++
+    }
+    y = 0
+    while y < height {
+        let drow = y * stride
+        let x: uint = 0
+        while x < stride {
+            let sa_val = (col_sums[x + 3] + half) / win
+            let alpha = (sa_val + 127) / 255
+            if alpha == 0 {
+                dst[drow + x] = 0
+                dst[drow + x + 1] = 0
+                dst[drow + x + 2] = 0
+                dst[drow + x + 3] = 0
+            } else {
+                let sr_val = (col_sums[x] + half) / win
+                let sg_val = (col_sums[x + 1] + half) / win
+                let sb_val = (col_sums[x + 2] + half) / win
+                let a_half = sa_val / 2
+                let r = (sr_val * 255 + a_half) / sa_val
+                let g = (sg_val * 255 + a_half) / sa_val
+                let b = (sb_val * 255 + a_half) / sa_val
+                dst[drow + x] = (r > 255 ? 255 : r).to(u8)
+                dst[drow + x + 1] = (g > 255 ? 255 : g).to(u8)
+                dst[drow + x + 2] = (b > 255 ? 255 : b).to(u8)
+                dst[drow + x + 3] = (alpha > 255 ? 255 : alpha).to(u8)
+            }
+            x += 4
+        }
+        let rem_y: uint = y > radius ? y - radius : 0
+        let add_y: uint = y + radius + 1 < height ? y + radius + 1 : height - 1
+        let rem_row = rem_y * stride
+        let add_row = add_y * stride
+        i = 0
+        while i < stride {
+            col_sums[i] = col_sums[i] + mid[add_row + i].to(uint) - mid[rem_row + i].to(uint)
+            i++
+        }
+        y++
+    }
+}
+
+fn gaussian_blur_plain(src: local &[u8], dst: local mut &[u8], width: uint, height: uint, c: uint, kernel: local &[float], radius: uint) {
+    let stride = width * c
+    let mid = [u8]{ 0 x stride * height }
+    let klen = kernel.length
+    let w_int = width.to(int)
+    let h_int = height.to(int)
+    let r_int = radius.to(int)
+    let sums: [float x 3] = { 0.0... }
+
+    // Horizontal pass
+    let y: uint = 0
+    while y < height {
+        let row = y * stride
+        let x: int = 0
+        while x < w_int {
+            let k: uint = 0
+            while k < c : sums[k++] = 0.0
+            let ki: uint = 0
+            while ki < klen {
+                let sx = x + ki.to(int) - r_int
+                if sx < 0 : sx = 0
+                else if sx >= w_int : sx = w_int - 1
+                let w = kernel[ki]
+                let at = row + sx.to(uint) * c
+                k = 0
+                while k < c {
+                    sums[k] += src[at + k].to(float) * w
+                    k++
+                }
+                ki++
+            }
+            let to = row + x.to(uint) * c
+            k = 0
+            while k < c {
+                mid[to + k] = clamp_byte(sums[k])
+                k++
+            }
+            x++
+        }
+        y++
+    }
+
+    // Vertical pass (row-by-row)
+    let row_sums = [float]{ 0.0 x stride }
+    let yi: int = 0
+    while yi < h_int {
+        let i: uint = 0
+        while i < stride : row_sums[i++] = 0.0
+        let ki: uint = 0
+        while ki < klen {
+            let sy = yi + ki.to(int) - r_int
+            if sy < 0 : sy = 0
+            else if sy >= h_int : sy = h_int - 1
+            let w = kernel[ki]
+            let srow = sy.to(uint) * stride
+            i = 0
+            while i < stride {
+                row_sums[i] += mid[srow + i].to(float) * w
+                i++
+            }
+            ki++
+        }
+        let drow = yi.to(uint) * stride
+        i = 0
+        while i < stride {
+            dst[drow + i] = clamp_byte(row_sums[i])
+            i++
+        }
+        yi++
+    }
+}
+
+fn gaussian_blur_rgba(src: local &[u8], dst: local mut &[u8], width: uint, height: uint, kernel: local &[float], radius: uint) {
+    let stride = width * 4
+    let mid = [u16]{ 0 x stride * height }
+    let klen = kernel.length
+    let w_int = width.to(int)
+    let h_int = height.to(int)
+    let r_int = radius.to(int)
+
+    // Horizontal pass: premultiply into u16
+    let y: uint = 0
+    while y < height {
+        let row = y * stride
+        let x: int = 0
+        while x < w_int {
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let sa = 0.0
+            let ki: uint = 0
+            while ki < klen {
+                let sx = x + ki.to(int) - r_int
+                if sx < 0 : sx = 0
+                else if sx >= w_int : sx = w_int - 1
+                let at = row + sx.to(uint) * 4
+                let wa = kernel[ki] * src[at + 3].to(float)
+                sr += src[at].to(float) * wa
+                sg += src[at + 1].to(float) * wa
+                sb += src[at + 2].to(float) * wa
+                sa += wa * 255.0
+                ki++
+            }
+            let to = row + x.to(uint) * 4
+            mid[to] = clamp_u16_premul(sr)
+            mid[to + 1] = clamp_u16_premul(sg)
+            mid[to + 2] = clamp_u16_premul(sb)
+            mid[to + 3] = clamp_u16_premul(sa)
+            x++
+        }
+        y++
+    }
+
+    // Vertical pass: row-by-row accumulate + unpremultiply
+    let row_sums = [float]{ 0.0 x stride }
+    let yi: int = 0
+    while yi < h_int {
+        let i: uint = 0
+        while i < stride : row_sums[i++] = 0.0
+        let ki: uint = 0
+        while ki < klen {
+            let sy = yi + ki.to(int) - r_int
+            if sy < 0 : sy = 0
+            else if sy >= h_int : sy = h_int - 1
+            let w = kernel[ki]
+            let srow = sy.to(uint) * stride
+            i = 0
+            while i < stride {
+                row_sums[i] += mid[srow + i].to(float) * w
+                i++
+            }
+            ki++
+        }
+        let drow = yi.to(uint) * stride
+        let x: uint = 0
+        while x < stride {
+            write_unpremul_pixel(dst, drow + x, row_sums[x], row_sums[x + 1], row_sums[x + 2], row_sums[x + 3] / 255.0)
+            x += 4
+        }
+        yi++
+    }
+}

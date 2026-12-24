@@ -178,8 +178,172 @@ extend Image {
     }
 }
 
+/// Reusable resizer that caches filter weights and scratch buffers across calls.
+///
+/// Use in servers, thumbnailers, or animation loops to avoid recomputing kernel weights
+/// and reallocating intermediate buffers on every frame.
++ class Resizer {
+    - h_weights: ?Weights (null)
+    - h_from: uint (0)
+    - h_to: uint (0)
+    - h_filter: Filter (Filter.lanczos)
+    - v_weights: ?Weights (null)
+    - v_from: uint (0)
+    - v_to: uint (0)
+    - v_filter: Filter (Filter.lanczos)
+    - mid_u8: mut &[u8] ([u8]{ 0 x 0 })
+    - mid_u16: mut &[u16] ([u16]{ 0 x 0 })
+    - row_sums: mut &[float] ([float]{ 0.0 x 0 })
+
+    /// Creates a new reusable resizer.
+    + static fn new() SELF {
+        return SELF{}
+    }
+
+    /// Clears cached filter weights and releases scratch buffers.
+    + fn reset() {
+        this.h_weights = null
+        this.h_from = 0
+        this.h_to = 0
+        this.v_weights = null
+        this.v_from = 0
+        this.v_to = 0
+        this.mid_u8 = [u8]{ 0 x 0 }
+        this.mid_u16 = [u16]{ 0 x 0 }
+        this.row_sums = [float]{ 0.0 x 0 }
+    }
+
+    /// Scales `src` to `width` by `height` using `filter`, reusing cached weights and scratch buffers.
+    + fn resize(src: Image, width: uint, height: uint, filter: Filter (Filter.lanczos)) Image !ImageError {
+        if width == 0 || height == 0 : throw .range("Empty resize")
+        check_dimensions(width, height, src.channels) !>
+        if width == src.width && height == src.height : return src.clone()
+        let out = Image.new(width, height, src.channels) !>
+        this.resize_into(src, out, filter) !>
+        return out
+    }
+
+    /// Scales `src` directly into `dst` using `filter`, reusing cached weights and scratch buffers.
+    + fn resize_into(src: Image, dst: Image, filter: Filter (Filter.lanczos)) !ImageError {
+        if dst.channels != src.channels : throw .range("Destination image channels do not match")
+        let width = dst.width
+        let height = dst.height
+        if width == src.width && height == src.height {
+            mem.copy(src.pixels, dst.pixels)
+            return
+        }
+        if filter == Filter.nearest {
+            src.resize_nearest_into(dst)
+            return
+        }
+        if src.channels == 4 {
+            this.resize_rgba_into(src, dst, filter) !>
+            return
+        }
+        let c = src.channels.to(uint)
+        if width == src.width {
+            let vw = this.get_v_weights(src.height, height, filter)
+            let sums = this.ensure_row_sums(width * c)
+            resample_columns_u8_w(src.pixels, src.width, dst.pixels, height, c, vw, sums)
+            return
+        }
+        if height == src.height {
+            let hw = this.get_h_weights(src.width, width, filter)
+            resample_rows_u8_w(src.pixels, src.width, src.height, dst.pixels, width, c, hw)
+            return
+        }
+        let hw = this.get_h_weights(src.width, width, filter)
+        let vw = this.get_v_weights(src.height, height, filter)
+        if width * src.height <= src.width * height {
+            check_dimensions(width, src.height, src.channels) !>
+            let mid = this.ensure_mid_u8(width * src.height * c)
+            let sums = this.ensure_row_sums(width * c)
+            resample_rows_u8_w(src.pixels, src.width, src.height, mid, width, c, hw)
+            resample_columns_u8_w(mid, width, dst.pixels, height, c, vw, sums)
+        } else {
+            check_dimensions(src.width, height, src.channels) !>
+            let mid = this.ensure_mid_u8(src.width * height * c)
+            let sums = this.ensure_row_sums(src.width * c)
+            resample_columns_u8_w(src.pixels, src.width, mid, height, c, vw, sums)
+            resample_rows_u8_w(mid, src.width, height, dst.pixels, width, c, hw)
+        }
+    }
+
+    - fn resize_rgba_into(src: Image, dst: Image, filter: Filter) !ImageError {
+        let width = dst.width
+        let height = dst.height
+        if width == src.width {
+            let vw = this.get_v_weights(src.height, height, filter)
+            let sums = this.ensure_row_sums(width * 4)
+            resample_columns_rgba_single_w(src.pixels, src.width, dst.pixels, height, vw, sums)
+            return
+        }
+        if height == src.height {
+            let hw = this.get_h_weights(src.width, width, filter)
+            resample_rows_rgba_single_w(src.pixels, src.width, src.height, dst.pixels, width, hw)
+            return
+        }
+        let hw = this.get_h_weights(src.width, width, filter)
+        let vw = this.get_v_weights(src.height, height, filter)
+        if width * src.height <= src.width * height {
+            check_dimensions(width, src.height, 4) !>
+            let mid = this.ensure_mid_u16(width * src.height * 4)
+            let sums = this.ensure_row_sums(width * 4)
+            resample_rows_rgba_premul_w(src.pixels, src.width, src.height, mid, width, hw)
+            resample_columns_rgba_unpremul_w(mid, width, dst.pixels, height, vw, sums)
+        } else {
+            check_dimensions(src.width, height, 4) !>
+            let mid = this.ensure_mid_u16(src.width * height * 4)
+            let sums = this.ensure_row_sums(src.width * 4)
+            resample_columns_rgba_premul_w(src.pixels, src.width, mid, height, vw, sums)
+            resample_rows_rgba_unpremul_w(mid, src.width, height, dst.pixels, width, hw)
+        }
+    }
+
+    - fn get_h_weights(from: uint, to: uint, filter: Filter) Weights {
+        let cached = this.h_weights
+        if isset(cached) && this.h_from == from && this.h_to == to && this.h_filter == filter : return cached
+        let w = Weights.compute(from, to, filter)
+        this.h_weights = w
+        this.h_from = from
+        this.h_to = to
+        this.h_filter = filter
+        return w
+    }
+
+    - fn get_v_weights(from: uint, to: uint, filter: Filter) Weights {
+        let cached = this.v_weights
+        if isset(cached) && this.v_from == from && this.v_to == to && this.v_filter == filter : return cached
+        let w = Weights.compute(from, to, filter)
+        this.v_weights = w
+        this.v_from = from
+        this.v_to = to
+        this.v_filter = filter
+        return w
+    }
+
+    - fn ensure_mid_u8(size: uint) mut &[u8] {
+        if this.mid_u8.length < size : this.mid_u8 = [u8]{ 0 x size }
+        return this.mid_u8.view(0, size)
+    }
+
+    - fn ensure_mid_u16(size: uint) mut &[u16] {
+        if this.mid_u16.length < size : this.mid_u16 = [u16]{ 0 x size }
+        return this.mid_u16.view(0, size)
+    }
+
+    - fn ensure_row_sums(size: uint) mut &[float] {
+        if this.row_sums.length < size : this.row_sums = [float]{ 0.0 x size }
+        return this.row_sums.view(0, size)
+    }
+}
+
 fn resample_rows_u8(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, c: uint, filter: Filter) {
     let weights = Weights.compute(src_w, dst_w, filter)
+    resample_rows_u8_w(src, src_w, height, dst, dst_w, c, weights)
+}
+
+fn resample_rows_u8_w(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, c: uint, weights: Weights) {
     let src_stride = src_w * c
     let dst_stride = dst_w * c
     let sums: [float x 4] = { 0.0... }
@@ -217,11 +381,15 @@ fn resample_rows_u8(src: local &[u8], src_w: uint, height: uint, dst: local mut 
     }
 }
 
-// Accumulates row-by-row for sequential memory access across columns
 fn resample_columns_u8(src: local &[u8], width: uint, src_h: uint, dst: local mut &[u8], dst_h: uint, c: uint, filter: Filter) {
     let weights = Weights.compute(src_h, dst_h, filter)
+    let row_sums = [float]{ 0.0 x width * c }
+    resample_columns_u8_w(src, width, dst, dst_h, c, weights, row_sums)
+}
+
+// Accumulates row-by-row for sequential memory access across columns
+fn resample_columns_u8_w(src: local &[u8], width: uint, dst: local mut &[u8], dst_h: uint, c: uint, weights: Weights, row_sums: local mut &[float]) {
     let stride = width * c
-    let row_sums = [float]{ 0.0 x stride }
     let y: uint = 0
     while y < dst_h {
         let start = weights.start[y]
@@ -253,6 +421,10 @@ fn resample_columns_u8(src: local &[u8], width: uint, src_h: uint, dst: local mu
 // Single-pass RGBA horizontal resample with on-the-fly premultiply + unpremultiply
 fn resample_rows_rgba_single(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, filter: Filter) {
     let weights = Weights.compute(src_w, dst_w, filter)
+    resample_rows_rgba_single_w(src, src_w, height, dst, dst_w, weights)
+}
+
+fn resample_rows_rgba_single_w(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, weights: Weights) {
     let src_stride = src_w * 4
     let dst_stride = dst_w * 4
     let y: uint = 0
@@ -290,8 +462,12 @@ fn resample_rows_rgba_single(src: local &[u8], src_w: uint, height: uint, dst: l
 // Single-pass RGBA vertical resample with on-the-fly premultiply + unpremultiply, row-by-row
 fn resample_columns_rgba_single(src: local &[u8], width: uint, src_h: uint, dst: local mut &[u8], dst_h: uint, filter: Filter) {
     let weights = Weights.compute(src_h, dst_h, filter)
+    let row_sums = [float]{ 0.0 x width * 4 }
+    resample_columns_rgba_single_w(src, width, dst, dst_h, weights, row_sums)
+}
+
+fn resample_columns_rgba_single_w(src: local &[u8], width: uint, dst: local mut &[u8], dst_h: uint, weights: Weights, row_sums: local mut &[float]) {
     let stride = width * 4
-    let row_sums = [float]{ 0.0 x stride }
     let y: uint = 0
     while y < dst_h {
         let start = weights.start[y]
@@ -328,6 +504,10 @@ fn resample_columns_rgba_single(src: local &[u8], width: uint, src_h: uint, dst:
 // Pass 1 (rows): premultiplied u8 -> u16 (r*a, g*a, b*a, a*255)
 fn resample_rows_rgba_premul(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u16], dst_w: uint, filter: Filter) {
     let weights = Weights.compute(src_w, dst_w, filter)
+    resample_rows_rgba_premul_w(src, src_w, height, dst, dst_w, weights)
+}
+
+fn resample_rows_rgba_premul_w(src: local &[u8], src_w: uint, height: uint, dst: local mut &[u16], dst_w: uint, weights: Weights) {
     let src_stride = src_w * 4
     let dst_stride = dst_w * 4
     let y: uint = 0
@@ -369,8 +549,12 @@ fn resample_rows_rgba_premul(src: local &[u8], src_w: uint, height: uint, dst: l
 // Pass 2 (columns): premultiplied u16 -> unpremultiplied u8, row-by-row
 fn resample_columns_rgba_unpremul(src: local &[u16], width: uint, src_h: uint, dst: local mut &[u8], dst_h: uint, filter: Filter) {
     let weights = Weights.compute(src_h, dst_h, filter)
+    let row_sums = [float]{ 0.0 x width * 4 }
+    resample_columns_rgba_unpremul_w(src, width, dst, dst_h, weights, row_sums)
+}
+
+fn resample_columns_rgba_unpremul_w(src: local &[u16], width: uint, dst: local mut &[u8], dst_h: uint, weights: Weights, row_sums: local mut &[float]) {
     let stride = width * 4
-    let row_sums = [float]{ 0.0 x stride }
     let y: uint = 0
     while y < dst_h {
         let start = weights.start[y]
@@ -402,8 +586,12 @@ fn resample_columns_rgba_unpremul(src: local &[u16], width: uint, src_h: uint, d
 // Pass 1 (columns): premultiplied u8 -> u16 (r*a, g*a, b*a, a*255), row-by-row
 fn resample_columns_rgba_premul(src: local &[u8], width: uint, src_h: uint, dst: local mut &[u16], dst_h: uint, filter: Filter) {
     let weights = Weights.compute(src_h, dst_h, filter)
+    let row_sums = [float]{ 0.0 x width * 4 }
+    resample_columns_rgba_premul_w(src, width, dst, dst_h, weights, row_sums)
+}
+
+fn resample_columns_rgba_premul_w(src: local &[u8], width: uint, dst: local mut &[u16], dst_h: uint, weights: Weights, row_sums: local mut &[float]) {
     let stride = width * 4
-    let row_sums = [float]{ 0.0 x stride }
     let y: uint = 0
     while y < dst_h {
         let start = weights.start[y]
@@ -440,6 +628,10 @@ fn resample_columns_rgba_premul(src: local &[u8], width: uint, src_h: uint, dst:
 // Pass 2 (rows): premultiplied u16 -> unpremultiplied u8
 fn resample_rows_rgba_unpremul(src: local &[u16], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, filter: Filter) {
     let weights = Weights.compute(src_w, dst_w, filter)
+    resample_rows_rgba_unpremul_w(src, src_w, height, dst, dst_w, weights)
+}
+
+fn resample_rows_rgba_unpremul_w(src: local &[u16], src_w: uint, height: uint, dst: local mut &[u8], dst_w: uint, weights: Weights) {
     let src_stride = src_w * 4
     let dst_stride = dst_w * 4
     let y: uint = 0

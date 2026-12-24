@@ -35,13 +35,13 @@ value COEFF_B (256)
 value COEFF_R (320)
 value COEFF_WHT (384)
 
-global coeff_bands: Array[u8] (Array[u8]{ 0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0 })
-global zigzag4: Array[u8] (Array[u8]{ 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 })
-global cat_probs: Array[u8] (Array[u8]{
+@shared coeff_bands: [u8 x 17] (.{ 0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0 })
+@shared zigzag4: [u8 x 16] (.{ 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 })
+@shared cat_probs: [u8 x 48] (.{
     173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0,
     180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0,
-    254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0,
+    254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0
 })
 
 // The boolean entropy decoder over one partition of the frame (zero-copy over `data`)

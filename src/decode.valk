@@ -8,6 +8,10 @@ use valk.io
     webp
     gif
     bmp
+    qoi
+    pnm
+    tga
+    ico
 }
 
 /// Header metadata returned by `probe` and `probe_file` without decoding pixels.
@@ -28,6 +32,8 @@ use valk.io
     + orientation: uint (1)
     /// Whether the file is an animated GIF or animated WebP.
     + animated: bool (false)
+    /// Number of frames (for animated GIF/WebP) or icon entries (for ICO); 1 for still images.
+    + frame_count: uint (1)
 }
 
 /// Limits and behaviour options for `decode_with`, `decode_*_with`, and `read_with`.
@@ -66,11 +72,16 @@ fn check_decode_limits(width: uint, height: uint, opts: DecodeOptions) !ImageErr
     if is_webp(data) : return Format.webp
     if is_gif(data) : return Format.gif
     if is_bmp(data) : return Format.bmp
+    if is_qoi(data) : return Format.qoi
+    if is_ico(data) : return Format.ico
+    if is_pnm(data) : return Format.pnm
+    if is_tga(data) : return Format.tga
     return null
 }
 
-/// Decodes an image, recognizing the format from its first bytes: PNG, JPEG, WebP, GIF
-/// or BMP. An animated GIF or WebP gives its first frame.
+/// Decodes an image, recognizing the format from its bytes: PNG, JPEG, WebP, GIF, BMP,
+/// QOI, Netpbm (PBM/PGM/PPM/PAM), TGA or ICO. An animated GIF or WebP gives its first frame;
+/// an ICO gives its highest-resolution entry.
 ///
 /// Anything else throws `invalid`.
 + fn decode(data: local &[u8]) Image !ImageError {
@@ -85,6 +96,10 @@ fn check_decode_limits(width: uint, height: uint, opts: DecodeOptions) !ImageErr
     if is_webp(data) : return decode_webp_with(data, options) !>
     if is_gif(data) : return decode_gif_with(data, options) !>
     if is_bmp(data) : return decode_bmp_with(data, options) !>
+    if is_qoi(data) : return decode_qoi_with(data, options) !>
+    if is_ico(data) : return decode_ico_with(data, options) !>
+    if is_pnm(data) : return decode_pnm_with(data, options) !>
+    if is_tga(data) : return decode_tga_with(data, options) !>
     throw .invalid("Unknown image format")
 }
 
@@ -114,11 +129,16 @@ extend Image {
         }
         if format == Format.webp : return this.encode_webp_into(out) !>
         if format == Format.gif : return this.encode_gif_into(out) !>
+        if format == Format.qoi : return this.encode_qoi_into(out) ! throw .invalid("Write failed: " + E.to_string())
+        if format == Format.pnm : return this.encode_pnm_into(out) ! throw .invalid("Write failed: " + E.to_string())
+        if format == Format.tga : return this.encode_tga_into(out) !>
+        if format == Format.ico : return this.encode_ico_into(out) !>
         return this.encode_bmp_into(out) ! throw .invalid("Write failed: " + E.to_string())
     }
 
-    /// Encodes the image by the extension of `path` (`.png`, `.jpg`/`.jpeg`, `.webp`, `.gif`
-    /// or `.bmp`) and writes it there, with each encoder's defaults; WebP is lossy.
+    /// Encodes the image by the extension of `path` (`.png`, `.jpg`/`.jpeg`, `.webp`, `.gif`,
+    /// `.bmp`, `.qoi`, `.pnm`/`.ppm`/`.pgm`/`.pbm`/`.pam`, `.tga` or `.ico`) and writes it there,
+    /// with each encoder's defaults; WebP is lossy.
     + fn write(path: String) !ImageError {
         let ext = fs.extension(path).lower()
         let format: Format = Format.png
@@ -127,6 +147,10 @@ extend Image {
         else if ext == "webp" : format = Format.webp
         else if ext == "gif" : format = Format.gif
         else if ext == "bmp" : format = Format.bmp
+        else if ext == "qoi" : format = Format.qoi
+        else if ext == "pnm" || ext == "ppm" || ext == "pgm" || ext == "pbm" || ext == "pam" : format = Format.pnm
+        else if ext == "tga" : format = Format.tga
+        else if ext == "ico" : format = Format.ico
         else : throw .unsupported("Writing ." + ext + " files")
         let stream = fs.stream(path, fs.OpenOptions { create: true, write: fs.WriteMode.truncate }) ! throw .invalid("Cannot write " + path + ": " + E.to_string())
         defer stream.close() ! {}

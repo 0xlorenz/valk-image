@@ -1,0 +1,213 @@
+use valk.io
+use valk.mem
+
+// QOI (Quite OK Image Format): fast lossless RGB/RGBA codec.
+
+value QOI_MAGIC ("qoif")
+
+/// Whether `data` starts with the QOI header signature.
++ fn is_qoi(data: local &[u8]) bool {
+    return data.length >= 22 && mem.equals(data.view(0, 4), QOI_MAGIC)
+}
+
+/// Decodes a QOI image into a 3-channel RGB or 4-channel RGBA `Image`.
++ fn decode_qoi(data: local &[u8]) Image !ImageError {
+    return decode_qoi_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes a QOI image like `decode_qoi`, enforcing `options`.
++ fn decode_qoi_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    if !is_qoi(data) : throw .invalid("Not a QOI file")
+    let width = read_u32_be(data, 4).to(uint)
+    let height = read_u32_be(data, 8).to(uint)
+    let channels = data[12]
+    let colorspace = data[13]
+    if width == 0 || height == 0 : throw .invalid("Empty QOI image")
+    if channels != 3 && channels != 4 : throw .invalid("Invalid QOI channel count")
+    if colorspace > 1 : throw .invalid("Invalid QOI colorspace")
+    check_decode_limits(width, height, options) !>
+
+    let end = data.length - 8
+    // Each encoded byte produces at most 62 pixels (QOI_OP_RUN)
+    let total = width * height
+    if total > (end - 14) * 62 : throw .invalid("Truncated QOI pixel data")
+
+    let img = Image.new(width, height, channels) !>
+    let out = img.pixels
+    let c = channels.to(uint)
+
+    let idx_r: [u8 x 64] = { 0... }
+    let idx_g: [u8 x 64] = { 0... }
+    let idx_b: [u8 x 64] = { 0... }
+    let idx_a: [u8 x 64] = { 0... }
+
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    let a: u8 = 255
+    let run: uint = 0
+    let pos: uint = 14
+    let px: uint = 0
+
+    while px < total {
+        if run > 0 {
+            run--
+        } else {
+            if pos >= end : throw .invalid("Truncated QOI pixel data")
+            let b1 = data[pos++]
+            if b1 == 0xfe {
+                if pos + 3 > end : throw .invalid("Truncated QOI RGB pixel")
+                r = data[pos]; g = data[pos + 1]; b = data[pos + 2]
+                pos += 3
+            } else if b1 == 0xff {
+                if pos + 4 > end : throw .invalid("Truncated QOI RGBA pixel")
+                r = data[pos]; g = data[pos + 1]; b = data[pos + 2]; a = data[pos + 3]
+                pos += 4
+            } else {
+                let tag = b1 & 0xc0
+                if tag == 0x00 {
+                    let h = (b1 & 0x3f).to(uint)
+                    r = idx_r[h]; g = idx_g[h]; b = idx_b[h]; a = idx_a[h]
+                } else if tag == 0x40 {
+                    r = r + ((b1 >> 4) & 0x03) - 2
+                    g = g + ((b1 >> 2) & 0x03) - 2
+                    b = b + (b1 & 0x03) - 2
+                } else if tag == 0x80 {
+                    if pos >= end : throw .invalid("Truncated QOI luma pixel")
+                    let b2 = data[pos++]
+                    let vg = (b1 & 0x3f) - 32
+                    r = r + vg - 8 + ((b2 >> 4) & 0x0f)
+                    g = g + vg
+                    b = b + vg - 8 + (b2 & 0x0f)
+                } else {
+                    run = (b1 & 0x3f).to(uint)
+                }
+            }
+            let h = qoi_hash(r, g, b, a)
+            idx_r[h] = r; idx_g[h] = g; idx_b[h] = b; idx_a[h] = a
+        }
+        let at = px * c
+        out[at] = r
+        out[at + 1] = g
+        out[at + 2] = b
+        if c == 4 : out[at + 3] = a
+        px++
+    }
+    return img
+}
+
+fn probe_qoi(data: local &[u8]) ImageInfo !ImageError {
+    if !is_qoi(data) : throw .invalid("Not a QOI file")
+    let width = read_u32_be(data, 4).to(uint)
+    let height = read_u32_be(data, 8).to(uint)
+    let channels = data[12]
+    let colorspace = data[13]
+    if width == 0 || height == 0 : throw .invalid("Empty QOI image")
+    if channels != 3 && channels != 4 : throw .invalid("Invalid QOI channel count")
+    if colorspace > 1 : throw .invalid("Invalid QOI colorspace")
+    return ImageInfo {
+        format: Format.qoi
+        width: width
+        height: height
+        channels: channels
+        has_alpha: channels == 4
+        orientation: 1
+        animated: false
+        frame_count: 1
+    }
+}
+
+fn qoi_hash(r: u8, g: u8, b: u8, a: u8) uint $inline {
+    return (r.to(uint) * 3 + g.to(uint) * 5 + b.to(uint) * 7 + a.to(uint) * 11) & 63
+}
+
+extend Image {
+    /// Encodes the image as a lossless QOI file. Gray images are stored as RGB.
+    + fn encode_qoi() String {
+        let out = ByteBuffer.new(this.pixels.length / 2 + 32)
+        this.encode_qoi_into(out) ! panic("A ByteBuffer write cannot fail")
+        return out.into_string()
+    }
+
+    /// Streams the image as a lossless QOI file to `out` and returns the bytes written.
+    + fn encode_qoi_into(out: io.Writer) uint !io.IoError {
+        let s = StreamBuf.new(out, 8192)
+        let out_c: u8 = this.channels == 4 ? 4 : 3
+        s.write(QOI_MAGIC) !>
+        s.write_u32_be(this.width.to(u32)) !>
+        s.write_u32_be(this.height.to(u32)) !>
+        s.write_byte(out_c) !>
+        s.write_byte(0) !> // sRGB with linear alpha
+
+        let idx_r: [u8 x 64] = { 0... }
+        let idx_g: [u8 x 64] = { 0... }
+        let idx_b: [u8 x 64] = { 0... }
+        let idx_a: [u8 x 64] = { 0... }
+
+        let pr: u8 = 0
+        let pg: u8 = 0
+        let pb: u8 = 0
+        let pa: u8 = 255
+        let run: uint = 0
+
+        let c = this.channels.to(uint)
+        let pixels = this.pixels
+        let total = this.width * this.height
+        let i: uint = 0
+        while i < total {
+            let at = i * c
+            let r = pixels[at]
+            let g = c == 1 ? r : pixels[at + 1]
+            let b = c == 1 ? r : pixels[at + 2]
+            let a: u8 = c == 4 ? pixels[at + 3] : 255
+
+            if r == pr && g == pg && b == pb && a == pa {
+                run++
+                if run == 62 || i + 1 == total {
+                    s.write_byte((0xc0 | (run - 1)).to(u8)) !>
+                    run = 0
+                }
+            } else {
+                if run > 0 {
+                    s.write_byte((0xc0 | (run - 1)).to(u8)) !>
+                    run = 0
+                }
+                let h = qoi_hash(r, g, b, a)
+                if idx_r[h] == r && idx_g[h] == g && idx_b[h] == b && idx_a[h] == a {
+                    s.write_byte(h.to(u8)) !>
+                } else {
+                    idx_r[h] = r; idx_g[h] = g; idx_b[h] = b; idx_a[h] = a
+                    if a == pa {
+                        let vr = (r - pr).to(i8).to(int)
+                        let vg = (g - pg).to(i8).to(int)
+                        let vb = (b - pb).to(i8).to(int)
+                        let vg_r = vr - vg
+                        let vg_b = vb - vg
+                        if vr > -3 && vr < 2 && vg > -3 && vg < 2 && vb > -3 && vb < 2 {
+                            s.write_byte((0x40 | ((vr + 2) << 4) | ((vg + 2) << 2) | (vb + 2)).to(u8)) !>
+                        } else if vg_r > -9 && vg_r < 8 && vg > -33 && vg < 32 && vg_b > -9 && vg_b < 8 {
+                            s.write_byte((0x80 | (vg + 32)).to(u8)) !>
+                            s.write_byte((((vg_r + 8) << 4) | (vg_b + 8)).to(u8)) !>
+                        } else {
+                            s.write_byte(0xfe) !>
+                            s.write_byte(r) !>
+                            s.write_byte(g) !>
+                            s.write_byte(b) !>
+                        }
+                    } else {
+                        s.write_byte(0xff) !>
+                        s.write_byte(r) !>
+                        s.write_byte(g) !>
+                        s.write_byte(b) !>
+                        s.write_byte(a) !>
+                    }
+                }
+                pr = r; pg = g; pb = b; pa = a
+            }
+            i++
+        }
+        s.write("\x00\x00\x00\x00\x00\x00\x00\x01") !>
+        s.flush() !>
+        return s.written
+    }
+}

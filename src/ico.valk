@@ -1,0 +1,289 @@
+use valk.io
+
+// Windows ICO container: supports both PNG-encoded entries and uncompressed DIB entries
+// (1, 4, 8, 24, 32-bit with XOR + AND masks). Encodes standard PNG-in-ICO entries.
+
+/// Whether `data` starts with a Windows ICO container header.
++ fn is_ico(data: local &[u8]) bool {
+    if data.length < 22 : return false
+    if read_u16_le(data, 0) != 0 || read_u16_le(data, 2) != 1 : return false
+    let count = read_u16_le(data, 4)
+    if count == 0 || 6 + count * 16 > data.length : return false
+    let size = read_u32_le(data, 14).to(uint)
+    let offset = read_u32_le(data, 18).to(uint)
+    if size < 8 || offset < 6 + count * 16 || offset > data.length || size > data.length - offset : return false
+    let payload = data.view(offset, size)
+    if is_png(payload) : return true
+    return payload.length >= 40 && read_u32_le(payload, 0) == 40
+}
+
+/// Decodes the highest-resolution entry of a Windows ICO file.
++ fn decode_ico(data: local &[u8]) Image !ImageError {
+    return decode_ico_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes the highest-resolution entry of a Windows ICO file like `decode_ico`, enforcing `options`.
++ fn decode_ico_with(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    let entries = parse_ico_dir(data) !>
+    let best = pick_best_ico_entry(entries)
+    return decode_ico_entry(data, best, options) !>
+}
+
+/// Decodes every icon entry in a Windows ICO file.
++ fn decode_ico_all(data: local &[u8]) Array[Image] !ImageError {
+    return decode_ico_all_with(data, DecodeOptions{}) !>
+}
+
+/// Decodes every icon entry in a Windows ICO file like `decode_ico_all`, enforcing `options`.
++ fn decode_ico_all_with(data: local &[u8], options: DecodeOptions) Array[Image] !ImageError {
+    let entries = parse_ico_dir(data) !>
+    if options.max_frames > 0 && entries.length > options.max_frames {
+        throw .too_large("The ICO exceeds max_frames")
+    }
+    let max_pixels = effective_max_pixels(options)
+    let total_pixels: uint = 0
+    let images = Array[Image]{}
+    each entries as entry {
+        let img = decode_ico_entry(data, entry, options) !>
+        total_pixels += img.width * img.height
+        if total_pixels > max_pixels : throw .too_large("ICO images exceed MAX_PIXELS")
+        images.append(img)
+    }
+    return images
+}
+
+fn probe_ico(data: local &[u8]) ImageInfo !ImageError {
+    let entries = parse_ico_dir(data) !>
+    let best = pick_best_ico_entry(entries)
+    let payload = data.view(best.offset, best.size)
+    if is_png(payload) {
+        let info = probe_png(payload, false) !>
+        return ImageInfo {
+            format: Format.ico
+            width: info.width
+            height: info.height
+            channels: info.channels
+            has_alpha: info.has_alpha
+            orientation: 1
+            animated: false
+            frame_count: entries.length
+        }
+    }
+    if payload.length < 40 : throw .invalid("Truncated ICO DIB header")
+    let header_size = read_u32_le(payload, 0).to(uint)
+    if header_size != 40 : throw .unsupported("Unsupported ICO DIB header")
+    let width = read_u32_le(payload, 4).to(uint)
+    let raw_h = read_u32_le(payload, 8).to(uint)
+    let height = raw_h / 2
+    if width == 0 || height == 0 : throw .invalid("Empty ICO image")
+    return ImageInfo {
+        format: Format.ico
+        width: width
+        height: height
+        channels: 4
+        has_alpha: true
+        orientation: 1
+        animated: false
+        frame_count: entries.length
+    }
+}
+
+class IcoEntry {
+    width: uint
+    height: uint
+    bpp: uint
+    size: uint
+    offset: uint
+}
+
+fn parse_ico_dir(data: local &[u8]) Array[IcoEntry] !ImageError {
+    if data.length < 6 : throw .invalid("Not an ICO file")
+    if read_u16_le(data, 0) != 0 || read_u16_le(data, 2) != 1 : throw .invalid("Not an ICO file")
+    let count = read_u16_le(data, 4)
+    if count == 0 : throw .invalid("ICO contains no images")
+    let dir_end = 6 + count * 16
+    if dir_end > data.length : throw .invalid("Truncated ICO directory")
+    let entries = Array[IcoEntry]{}
+    let i: uint = 0
+    while i < count {
+        let at = 6 + i * 16
+        let w: uint = data[at] == 0 ? 256 : data[at].to(uint)
+        let h: uint = data[at + 1] == 0 ? 256 : data[at + 1].to(uint)
+        let bpp = read_u16_le(data, at + 6)
+        let size = read_u32_le(data, at + 8).to(uint)
+        let offset = read_u32_le(data, at + 12).to(uint)
+        if size == 0 || offset < dir_end || offset > data.length || size > data.length - offset {
+            throw .invalid("ICO entry outside file bounds")
+        }
+        entries.append(IcoEntry { width: w, height: h, bpp: bpp, size: size, offset: offset })
+        i++
+    }
+    return entries
+}
+
+fn pick_best_ico_entry(entries: Array[IcoEntry]) IcoEntry {
+    let best = entries[0]
+    let best_area = best.width * best.height
+    each entries as e {
+        let area = e.width * e.height
+        if area > best_area || (area == best_area && e.bpp > best.bpp) {
+            best = e
+            best_area = area
+        }
+    }
+    return best
+}
+
+fn decode_ico_entry(data: local &[u8], entry: IcoEntry, options: DecodeOptions) Image !ImageError {
+    let payload = data.view(entry.offset, entry.size)
+    if is_png(payload) : return decode_png_with(payload, options) !>
+    return decode_ico_dib(payload, options) !>
+}
+
+// Decodes a DIB-formatted ICO entry (40-byte BITMAPINFOHEADER + palette + XOR mask + 1-bit AND mask)
+fn decode_ico_dib(data: local &[u8], options: DecodeOptions) Image !ImageError {
+    if data.length < 40 : throw .invalid("Truncated ICO DIB header")
+    let header_size = read_u32_le(data, 0).to(uint)
+    if header_size != 40 : throw .unsupported("Unsupported ICO DIB header")
+    let width_raw = read_u32_le(data, 4).to(i32).to(int)
+    let height_raw = read_u32_le(data, 8).to(i32).to(int)
+    let bits = read_u16_le(data, 14)
+    let compression = read_u32_le(data, 16).to(uint)
+    if compression != 0 : throw .unsupported("Compressed ICO DIB")
+    if width_raw <= 0 || height_raw < 2 : throw .invalid("Invalid ICO DIB dimensions")
+    let width = width_raw.to(uint)
+    let height = (height_raw / 2).to(uint)
+    check_decode_limits(width, height, options) !>
+    if bits != 1 && bits != 4 && bits != 8 && bits != 24 && bits != 32 : throw .unsupported("Unsupported ICO bit depth")
+
+    let colors_used = read_u32_le(data, 32).to(uint)
+    let palette_size: uint = 0
+    if bits <= 8 : palette_size = colors_used == 0 ? (1 << bits) : colors_used
+    let palette_at: uint = 40
+    let xor_at = palette_at + palette_size * 4
+    let xor_stride = ((width * bits + 31) / 32) * 4
+    let and_at = xor_at + xor_stride * height
+    let and_stride = ((width + 31) / 32) * 4
+    if and_at > data.length : throw .invalid("Truncated ICO pixel data")
+    let has_and_mask = and_at + and_stride * height <= data.length
+
+    let img = Image.new(width, height, 4) !>
+    let has_alpha_byte = false
+    if bits == 32 {
+        let y: uint = 0
+        while y < height && !has_alpha_byte {
+            let row = xor_at + y * xor_stride
+            let x: uint = 0
+            while x < width {
+                if data[row + x * 4 + 3] != 0 {
+                    has_alpha_byte = true
+                    break
+                }
+                x++
+            }
+            y++
+        }
+    }
+
+    let y: uint = 0
+    while y < height {
+        let xor_row = xor_at + y * xor_stride
+        let and_row = and_at + y * and_stride
+        let dst = img.row(height - 1 - y)
+        let x: uint = 0
+        while x < width {
+            let at = x * 4
+            if bits <= 8 {
+                let bit = x * bits
+                let byte = data[xor_row + bit / 8].to(uint)
+                let idx = bits == 8 ? byte : (byte >> (8 - bits - (bit % 8))) & ((1 << bits) - 1)
+                if idx >= palette_size : throw .invalid("ICO pixel outside palette")
+                let entry = palette_at + idx * 4
+                dst[at] = data[entry + 2]
+                dst[at + 1] = data[entry + 1]
+                dst[at + 2] = data[entry]
+                dst[at + 3] = 255
+            } else if bits == 24 {
+                let src = xor_row + x * 3
+                dst[at] = data[src + 2]
+                dst[at + 1] = data[src + 1]
+                dst[at + 2] = data[src]
+                dst[at + 3] = 255
+            } else {
+                let src = xor_row + x * 4
+                dst[at] = data[src + 2]
+                dst[at + 1] = data[src + 1]
+                dst[at + 2] = data[src]
+                dst[at + 3] = has_alpha_byte ? data[src + 3] : 255
+            }
+            if !has_alpha_byte && has_and_mask {
+                let mask_bit = (data[and_row + x / 8].to(uint) >> (7 - (x & 7))) & 1
+                if mask_bit == 1 : dst[at + 3] = 0
+            }
+            x++
+        }
+        y++
+    }
+    return img
+}
+
+extend Image {
+    /// Encodes the image as a single-entry Windows ICO file (PNG payload).
+    ///
+    /// Throws `range` when width or height exceeds 256 pixels, the ICO directory limit.
+    + fn encode_ico() String !ImageError {
+        let out = ByteBuffer.new(this.pixels.length / 2 + 64)
+        this.encode_ico_into(out) !>
+        return out.into_string()
+    }
+
+    /// Streams the image as a single-entry Windows ICO file to `out` and returns bytes written.
+    + fn encode_ico_into(out: io.Writer) uint !ImageError {
+        let list = Array[Image]{ this }
+        return encode_ico_multi_into(list, out) !>
+    }
+}
+
+/// Encodes multiple images (e.g. 16x16, 32x32, 256x256) into one multi-resolution Windows ICO file.
+///
+/// Throws `range` when `images` is empty, has more than 65535 entries, or any image exceeds 256x256.
++ fn encode_ico_multi(images: local &[Image]) String !ImageError {
+    let out = ByteBuffer.new(1024)
+    encode_ico_multi_into(images, out) !>
+    return out.into_string()
+}
+
+/// Streams multiple images as a multi-resolution Windows ICO file to `out` and returns bytes written.
++ fn encode_ico_multi_into(images: local &[Image], out: io.Writer) uint !ImageError {
+    if images.length == 0 : throw .range("ICO requires at least one image")
+    if images.length > 65535 : throw .range("ICO supports at most 65535 images")
+    let payloads = Array[String]{}
+    each images as img {
+        if img.width > 256 || img.height > 256 : throw .range("ICO entries are limited to 256x256 pixels")
+        payloads.append(img.encode_png(6))
+    }
+
+    let s = StreamBuf.new(out, 4096)
+    s.write_u16_le(0) ! throw .invalid("Write failed: " + E.to_string())
+    s.write_u16_le(1) ! throw .invalid("Write failed: " + E.to_string())
+    s.write_u16_le(images.length.to(u16)) ! throw .invalid("Write failed: " + E.to_string())
+
+    let offset: uint = 6 + images.length * 16
+    each images as img, i {
+        let payload = payloads[i]
+        s.write_byte(img.width == 256 ? 0 : img.width.to(u8)) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_byte(img.height == 256 ? 0 : img.height.to(u8)) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_byte(0) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_byte(0) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_u16_le(1) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_u16_le((img.channels.to(uint) * 8).to(u16)) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_u32_le(payload.bytes.to(u32)) ! throw .invalid("Write failed: " + E.to_string())
+        s.write_u32_le(offset.to(u32)) ! throw .invalid("Write failed: " + E.to_string())
+        offset += payload.bytes
+    }
+    each payloads as payload {
+        s.write(payload) ! throw .invalid("Write failed: " + E.to_string())
+    }
+    s.flush() ! throw .invalid("Write failed: " + E.to_string())
+    return s.written
+}

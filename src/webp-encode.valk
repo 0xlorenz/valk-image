@@ -183,12 +183,14 @@ fn check_webp_size(width: uint, height: uint) !ImageError {
 
 // Writes a RIFF WebP file holding one chunk directly to `out`
 fn write_webp_file_to(out: io.Writer, fourcc: String, data: local &[u8]) uint !io.IoError {
-    let hdr = ByteBuffer.new(20)
-    hdr.write("RIFF")
-    hdr.write_u32_le((12 + data.length + (data.length & 1)).to(u32))
-    hdr.write("WEBP")
-    hdr.write(fourcc)
-    hdr.write_u32_le(data.length.to(u32))
+    let hdr: [u8 x 20] = { 0... }
+    let riff_size = (12 + data.length + (data.length & 1)).to(u32)
+    let len32 = data.length.to(u32)
+    hdr[0] = 'R'; hdr[1] = 'I'; hdr[2] = 'F'; hdr[3] = 'F'
+    put_u32_le(hdr, 4, riff_size)
+    hdr[8] = 'W'; hdr[9] = 'E'; hdr[10] = 'B'; hdr[11] = 'P'
+    hdr[12] = fourcc[0]; hdr[13] = fourcc[1]; hdr[14] = fourcc[2]; hdr[15] = fourcc[3]
+    put_u32_le(hdr, 16, len32)
     let written = write_all(out, hdr) !>
     if data.length > 0 : written += write_all(out, data) !>
     if (data.length & 1) == 1 : written += write_all(out, "\x00") !>
@@ -197,13 +199,20 @@ fn write_webp_file_to(out: io.Writer, fourcc: String, data: local &[u8]) uint !i
 
 // Writes one RIFF chunk (padded to an even size) directly to `out`
 fn write_chunk_to(out: io.Writer, fourcc: String, data: local &[u8]) uint !io.IoError {
-    let hdr = ByteBuffer.new(8)
-    hdr.write(fourcc)
-    hdr.write_u32_le(data.length.to(u32))
+    let hdr: [u8 x 8] = { 0... }
+    hdr[0] = fourcc[0]; hdr[1] = fourcc[1]; hdr[2] = fourcc[2]; hdr[3] = fourcc[3]
+    put_u32_le(hdr, 4, data.length.to(u32))
     let written = write_all(out, hdr) !>
     if data.length > 0 : written += write_all(out, data) !>
     if (data.length & 1) == 1 : written += write_all(out, "\x00") !>
     return written
+}
+
+fn put_u32_le(buf: local mut &[u8], at: uint, v: u32) $inline {
+    buf[at] = (v & 0xff).to(u8)
+    buf[at + 1] = ((v >> 8) & 0xff).to(u8)
+    buf[at + 2] = ((v >> 16) & 0xff).to(u8)
+    buf[at + 3] = ((v >> 24) & 0xff).to(u8)
 }
 
 // A RIFF chunk, padded to an even size

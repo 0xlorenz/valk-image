@@ -1,0 +1,150 @@
+use image
+
+test "Composite: all blend modes and opacity" {
+    let base = image.Image.new(4, 4, 4) !!
+    base.fill(.{ 200, 100, 50, 255 })
+    let top = image.Image.new(4, 4, 4) !!
+    top.fill(.{ 128, 200, 200, 255 })
+
+    // multiply: (200*128)/255 ~= 100, (100*200)/255 ~= 78, (50*200)/255 ~= 39
+    let mul = base.clone()
+    mul.composite(top, 0, 0, image.BlendMode.multiply)
+    assert(mul.get(0, 0, 0) >= 99 && mul.get(0, 0, 0) <= 101)
+    assert(mul.get(0, 0, 1) >= 77 && mul.get(0, 0, 1) <= 79)
+    assert(mul.get(0, 0, 2) >= 38 && mul.get(0, 0, 2) <= 40)
+
+    // screen: 255 - (55*127)/255 ~= 228
+    let scr = base.clone()
+    scr.composite(top, 0, 0, image.BlendMode.screen)
+    assert(scr.get(0, 0, 0) >= 227 && scr.get(0, 0, 0) <= 229)
+
+    // darken / lighten
+    let dk = base.clone()
+    dk.composite(top, 0, 0, image.BlendMode.darken)
+    assert(dk.get(0, 0, 0) == 128 && dk.get(0, 0, 1) == 100 && dk.get(0, 0, 2) == 50)
+    let lt = base.clone()
+    lt.composite(top, 0, 0, image.BlendMode.lighten)
+    assert(lt.get(0, 0, 0) == 200 && lt.get(0, 0, 1) == 200 && lt.get(0, 0, 2) == 200)
+
+    // add (clamped to 255) & difference
+    let add = base.clone()
+    add.composite(top, 0, 0, image.BlendMode.add)
+    assert(add.get(0, 0, 0) == 255 && add.get(0, 0, 1) == 255 && add.get(0, 0, 2) == 250)
+    let dif = base.clone()
+    dif.composite(top, 0, 0, image.BlendMode.difference)
+    assert(dif.get(0, 0, 0) == 72 && dif.get(0, 0, 1) == 100 && dif.get(0, 0, 2) == 150)
+
+    // overlay
+    let ov = base.clone()
+    ov.composite(top, 0, 0, image.BlendMode.overlay)
+    assert(ov.get(0, 0, 0) >= 199 && ov.get(0, 0, 0) <= 201)
+
+    // opacity = 0 leaves base untouched; opacity = 0.5 blends halfway
+    let zero = base.clone()
+    zero.composite(top, 0, 0, image.BlendMode.src_over, 0.0)
+    assert(zero.equals(base))
+    let half = base.clone()
+    half.composite(top, 0, 0, image.BlendMode.src_over, 0.5)
+    assert(half.get(0, 0, 0) >= 163 && half.get(0, 0, 0) <= 165)
+
+    // copy with opacity sets alpha
+    let cp = base.clone()
+    cp.composite(top, 1, 1, image.BlendMode.copy, 0.5)
+    assert(cp.get(1, 1, 0) == 128 && cp.get(1, 1, 3) == 128)
+    assert(cp.get(0, 0, 0) == 200 && cp.get(0, 0, 3) == 255)
+}
+
+test "Drawing: draw_pixel, draw_line, draw_rect, draw_circle, and fill_circle" {
+    let canvas = image.Image.new(20, 20, 4) !!
+    canvas.fill(.{ 0, 0, 0, 255 })
+
+    // draw_pixel ignores OOB and blends semi-transparent
+    canvas.draw_pixel(-5, 100, .{ 255, 0, 0, 255 })
+    canvas.draw_pixel(1, 1, .{ 255, 0, 0, 128 })
+    assert(canvas.get(1, 1, 0) >= 127 && canvas.get(1, 1, 0) <= 129)
+
+    // draw_line clipped from far outside the canvas
+    let line_img = image.Image.new(10, 10, 3) !!
+    line_img.draw_line(-10000, -10000, 10000, 10000, .{ 255, 255, 255 })
+    let i: uint = 0
+    while i < 10 {
+        assert(line_img.get(i, i, 0) == 255)
+        i++
+    }
+    assert(line_img.get(0, 9, 0) == 0 && line_img.get(9, 0, 0) == 0)
+
+    // draw_rect outline with semi-transparent color must NOT double-blend corners
+    let rect_img = image.Image.new(10, 10, 4) !!
+    rect_img.fill(.{ 0, 0, 0, 255 })
+    rect_img.draw_rect(2, 2, 6, 6, .{ 255, 0, 0, 128 }, 1, true)
+    assert(rect_img.get(2, 2, 0) == rect_img.get(4, 2, 0)) // corner == edge
+    assert(rect_img.get(2, 2, 0) >= 127 && rect_img.get(2, 2, 0) <= 129)
+    assert(rect_img.get(4, 4, 0) == 0) // interior untouched
+
+    // draw_circle outline
+    let circ = image.Image.new(21, 21, 1) !!
+    circ.draw_circle(10, 10, 5, .{ 255 })
+    assert(circ.get(15, 10) == 255 && circ.get(5, 10) == 255 && circ.get(10, 15) == 255 && circ.get(10, 5) == 255)
+    assert(circ.get(10, 10) == 0)
+
+    // fill_circle with semi-transparent color must be uniform (no double-blending)
+    let fc = image.Image.new(21, 21, 4) !!
+    fc.fill(.{ 0, 0, 0, 255 })
+    fc.fill_circle(10, 10, 5, .{ 255, 0, 0, 128 })
+    let center_r = fc.get(10, 10, 0)
+    assert(center_r >= 127 && center_r <= 129)
+    assert(fc.get(13, 10, 0) == center_r && fc.get(10, 13, 0) == center_r)
+    assert(fc.get(0, 0, 0) == 0)
+}
+
+test "Analysis: histogram, average_color, dominant_color, equals, mse, psnr, and diff" {
+    let img = image.Image.new(10, 10, 4) !!
+    img.fill(.{ 40, 80, 160, 255 })
+    img.fill_rect(0, 0, 2, 10, .{ 220, 20, 20, 255 }) // 20 red pixels, 80 blue-ish pixels
+
+    let h = img.histogram()
+    assert(h.r[40] == 80 && h.r[220] == 20 && h.a[255] == 100)
+    let sum: uint = 0
+    each h.luma as n : sum += n
+    assert(sum == 100)
+
+    let avg = img.average_color()
+    // r = (80*40 + 20*220)/100 = 76
+    assert(avg.r == 76 && avg.g == 68 && avg.b == 132 && avg.a == 255)
+
+    let dom = img.dominant_color()
+    assert(dom.r == 40 && dom.g == 80 && dom.b == 160 && dom.a == 255)
+
+    // All-transparent image -> dominant_color is transparent black
+    let clear = image.Image.new(4, 4, 4) !!
+    let clear_dom = clear.dominant_color()
+    assert(clear_dom.r == 0 && clear_dom.g == 0 && clear_dom.b == 0 && clear_dom.a == 0)
+
+    // equals, mse, psnr, diff
+    let copy = img.clone()
+    assert(img.equals(copy))
+    assert((img.mse(copy) !!) == 0.0)
+    assert((img.psnr(copy) !!).is_infinite())
+
+    copy.set(0, 0, 230, 0) // +10 on 1 of 400 bytes -> mse = 100 / 400 = 0.25
+    assert(!img.equals(copy))
+    assert(img.equals(copy, 10))
+    assert(!img.equals(copy, 9))
+    let m = img.mse(copy) !!
+    assert(m > 0.249 && m < 0.251)
+    let p = img.psnr(copy) !!
+    // 10 * log10(65025 / 0.25) ~= 54.15 dB
+    assert(p > 54.1 && p < 54.2)
+
+    let d = img.diff(copy) !!
+    assert(d.get(0, 0, 0) == 10 && d.get(0, 0, 1) == 0 && d.get(0, 0, 3) == 255)
+    assert(d.get(5, 5, 0) == 0 && d.get(5, 5, 3) == 255)
+
+    // Mismatched dimensions throw range
+    let mismatch = false
+    img.mse(image.Image.new(2, 2, 4) !!) ! {
+        assert(E is .range)
+        mismatch = true
+    }
+    assert(mismatch)
+}

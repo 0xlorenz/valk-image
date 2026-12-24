@@ -1,0 +1,238 @@
+use valk.math
+use valk.mem
+
+/// An 8-bit RGBA color.
++ class Color {
+    + r: u8
+    + g: u8
+    + b: u8
+    + a: u8 (255)
+}
+
+/// Per-channel 256-bin histograms returned by `Image.histogram`.
++ class Histogram {
+    /// Red channel counts (or gray for 1-channel images), 256 bins.
+    + r: &[uint]
+    /// Green channel counts (or gray for 1-channel images), 256 bins.
+    + g: &[uint]
+    /// Blue channel counts (or gray for 1-channel images), 256 bins.
+    + b: &[uint]
+    /// Alpha channel counts (all in bin 255 for opaque formats), 256 bins.
+    + a: &[uint]
+    /// Rec. 601 luminance counts, 256 bins.
+    + luma: &[uint]
+}
+
+extend Image {
+    /// Computes 256-bin histograms for R, G, B, A, and Rec. 601 luminance.
+    + fn histogram() Histogram {
+        let r = [uint]{ 0 x 256 }
+        let g = [uint]{ 0 x 256 }
+        let b = [uint]{ 0 x 256 }
+        let a = [uint]{ 0 x 256 }
+        let luma = [uint]{ 0 x 256 }
+        let c = this.channels.to(uint)
+        let pixels = this.pixels
+        let count = this.width * this.height
+        if c == 1 {
+            let i: uint = 0
+            while i < count {
+                let v = pixels[i].to(uint)
+                r[v]++; g[v]++; b[v]++; luma[v]++
+                i++
+            }
+            a[255] = count
+        } else {
+            let i: uint = 0
+            while i < count {
+                let at = i * c
+                let rv = pixels[at].to(uint)
+                let gv = pixels[at + 1].to(uint)
+                let bv = pixels[at + 2].to(uint)
+                r[rv]++; g[gv]++; b[bv]++
+                let lv = (rv * 299 + gv * 587 + bv * 114 + 500) / 1000
+                luma[lv]++
+                if c == 4 : a[pixels[at + 3].to(uint)]++
+                i++
+            }
+            if c == 3 : a[255] = count
+        }
+        return Histogram { r: r, g: g, b: b, a: a, luma: luma }
+    }
+
+    /// Returns the mean RGBA color of all pixels in the image.
+    + fn average_color() Color {
+        let c = this.channels.to(uint)
+        let pixels = this.pixels
+        let count = this.width * this.height
+        let sr: uint = 0
+        let sg: uint = 0
+        let sb: uint = 0
+        let sa: uint = 0
+        if c == 1 {
+            let i: uint = 0
+            while i < count {
+                sr += pixels[i].to(uint)
+                i++
+            }
+            let avg = ((sr + count / 2) / count).to(u8)
+            return Color { r: avg, g: avg, b: avg, a: 255 }
+        }
+        let i: uint = 0
+        while i < count {
+            let at = i * c
+            sr += pixels[at].to(uint)
+            sg += pixels[at + 1].to(uint)
+            sb += pixels[at + 2].to(uint)
+            if c == 4 : sa += pixels[at + 3].to(uint)
+            i++
+        }
+        let half = count / 2
+        return Color {
+            r: ((sr + half) / count).to(u8)
+            g: ((sg + half) / count).to(u8)
+            b: ((sb + half) / count).to(u8)
+            a: c == 4 ? ((sa + half) / count).to(u8) : 255
+        }
+    }
+
+    /// Returns the most prominent non-transparent color using a 15-bit color histogram.
+    ///
+    /// Returns transparent black when every pixel has alpha `< 128`.
+    + fn dominant_color() Color {
+        let c = this.channels.to(uint)
+        let pixels = this.pixels
+        let count = this.width * this.height
+        let counts = [uint]{ 0 x 32768 }
+        let best_bin: uint = 0
+        let best_count: uint = 0
+        let i: uint = 0
+        while i < count {
+            let at = i * c
+            if c == 4 && pixels[at + 3] < ALPHA_CUTOFF {
+                i++
+                continue
+            }
+            let r = pixels[at].to(uint)
+            let g = c == 1 ? r : pixels[at + 1].to(uint)
+            let b = c == 1 ? r : pixels[at + 2].to(uint)
+            let bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+            let n = counts[bin] + 1
+            counts[bin] = n
+            if n > best_count {
+                best_count = n
+                best_bin = bin
+            }
+            i++
+        }
+        if best_count == 0 : return Color { r: 0, g: 0, b: 0, a: 0 }
+        // Average the exact pixels in the winning bin
+        let sr: uint = 0
+        let sg: uint = 0
+        let sb: uint = 0
+        i = 0
+        while i < count {
+            let at = i * c
+            if c == 4 && pixels[at + 3] < ALPHA_CUTOFF {
+                i++
+                continue
+            }
+            let r = pixels[at].to(uint)
+            let g = c == 1 ? r : pixels[at + 1].to(uint)
+            let b = c == 1 ? r : pixels[at + 2].to(uint)
+            let bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+            if bin == best_bin {
+                sr += r; sg += g; sb += b
+            }
+            i++
+        }
+        let half = best_count / 2
+        return Color {
+            r: ((sr + half) / best_count).to(u8)
+            g: ((sg + half) / best_count).to(u8)
+            b: ((sb + half) / best_count).to(u8)
+            a: 255
+        }
+    }
+
+    /// Returns whether `other` has the same dimensions, channels, and pixel values within `tolerance`.
+    + fn equals(other: Image, tolerance: u8 (0)) bool {
+        if this.width != other.width || this.height != other.height || this.channels != other.channels : return false
+        if tolerance == 0 : return mem.equals(this.pixels, other.pixels)
+        let a = this.pixels
+        let b = other.pixels
+        let tol = tolerance.to(int)
+        let i: uint = 0
+        while i < a.length {
+            let d = a[i].to(int) - b[i].to(int)
+            if d > tol || d < 0 - tol : return false
+            i++
+        }
+        return true
+    }
+
+    /// Returns the Mean Squared Error between this image and `other`.
+    ///
+    /// Throws `range` when dimensions or channels differ.
+    + fn mse(other: Image) f64 !ImageError {
+        if this.width != other.width || this.height != other.height || this.channels != other.channels {
+            throw .range("Images must have matching dimensions and channels")
+        }
+        let a = this.pixels
+        let b = other.pixels
+        let sum: f64 = 0.0
+        let i: uint = 0
+        while i < a.length {
+            let d = (a[i].to(int) - b[i].to(int)).to(f64)
+            sum += d * d
+            i++
+        }
+        return sum / a.length.to(f64)
+    }
+
+    /// Returns the Peak Signal-to-Noise Ratio (in dB) between this image and `other`.
+    ///
+    /// Returns positive infinity when the images are identical. Throws `range` when dimensions
+    /// or channels differ.
+    + fn psnr(other: Image) f64 !ImageError {
+        let m = this.mse(other) !>
+        if m == 0.0 : return 0.0 - math.log10(0.0)
+        return 10.0 * math.log10(65025.0 / m)
+    }
+
+    /// Returns an image containing the absolute per-channel difference `|this - other|`.
+    ///
+    /// On RGBA images, the output alpha channel is set to 255 so differences remain visible.
+    /// Throws `range` when dimensions or channels differ.
+    + fn diff(other: Image) SELF !ImageError {
+        if this.width != other.width || this.height != other.height || this.channels != other.channels {
+            throw .range("Images must have matching dimensions and channels")
+        }
+        let out = SELF.new(this.width, this.height, this.channels) !!
+        let a = this.pixels
+        let b = other.pixels
+        let dst = out.pixels
+        let c = this.channels.to(uint)
+        if c == 4 {
+            let i: uint = 0
+            while i < a.length {
+                let dr = a[i].to(int) - b[i].to(int)
+                let dg = a[i + 1].to(int) - b[i + 1].to(int)
+                let db = a[i + 2].to(int) - b[i + 2].to(int)
+                dst[i] = (dr < 0 ? 0 - dr : dr).to(u8)
+                dst[i + 1] = (dg < 0 ? 0 - dg : dg).to(u8)
+                dst[i + 2] = (db < 0 ? 0 - db : db).to(u8)
+                dst[i + 3] = 255
+                i += 4
+            }
+            return out
+        }
+        let i: uint = 0
+        while i < a.length {
+            let d = a[i].to(int) - b[i].to(int)
+            dst[i] = (d < 0 ? 0 - d : d).to(u8)
+            i++
+        }
+        return out
+    }
+}

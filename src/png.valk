@@ -31,51 +31,63 @@ class PngIdatWriter is io.Writer {
     }
 }
 
+/// Row filtering strategy for `encode_png` and `encode_png_into`.
+///
+/// `adaptive` evaluates all five PNG filters per row for best compression; fixed strategies
+/// (`none`, `sub`, `up`, `average`, `paeth`) skip the search for faster encoding.
++ enum PngFilter {
+    adaptive
+    none
+    sub
+    up
+    average
+    paeth
+}
+
 extend Image {
     /// Encodes the image as PNG: 8-bit gray, RGB or RGBA.
     ///
-    /// Uses adaptive per-row filtering (None, Sub, Up, Average, Paeth) when `level > 0`,
-    /// or unfiltered rows when `level == 0`.
-    + fn encode_png(level: uint (6)) String {
+    /// Uses `filter` (default `adaptive` when `level > 0`, or `none` when `level == 0`).
+    + fn encode_png(level: uint (6), filter: PngFilter (PngFilter.adaptive)) String {
         let out = ByteBuffer.new(this.pixels.length / 2 + 64)
-        this.encode_png_into(out, level) ! panic("A ByteBuffer write cannot fail")
+        this.encode_png_into(out, level, filter) ! panic("A ByteBuffer write cannot fail")
         return out.into_string()
     }
 
     /// Streams the image as PNG to `out` and returns the bytes written; see `encode_png`.
-    + fn encode_png_into(out: io.Writer, level: uint (6)) uint !io.IoError {
+    + fn encode_png_into(out: io.Writer, level: uint (6), filter: PngFilter (PngFilter.adaptive)) uint !io.IoError {
         let written = write_all(out, PNG_SIGNATURE) !>
-        let header = ByteBuffer.new(13)
-        header.write_u32_be(this.width.to(u32))
-        header.write_u32_be(this.height.to(u32))
-        header.write_byte(8)
-        header.write_byte(this.channels == 1 ? 0 : (this.channels == 3 ? 2 : 6))
-        header.write_byte(0)
-        header.write_byte(0)
-        header.write_byte(0)
+        let header: [u8 x 13] = { 0... }
+        put_u32_be(header, 0, this.width.to(u32))
+        put_u32_be(header, 4, this.height.to(u32))
+        header[8] = 8
+        header[9] = this.channels == 1 ? 0 : (this.channels == 3 ? 2 : 6)
         written += write_png_chunk_to(out, "IHDR", header) !>
 
         let stride = this.stride
         let c = this.channels.to(uint)
         let idat_writer = PngIdatWriter { out: out }
         let compressor = compress.Compressor.new(idat_writer, compress.Format.zlib, level)
-        // Reusable row scratch buffers: 1 filter byte + `stride` filtered bytes
+        let effective = level == 0 ? PngFilter.none : filter
         let best = [u8]{ 0 x stride + 1 }
-        let cand = [u8]{ 0 x (level > 0 ? stride + 1 : 0) }
+        let cand = [u8]{ 0 x (effective == PngFilter.adaptive ? stride + 1 : 0) }
         let empty_row = [u8]{ 0 x stride }
 
         let y: uint = 0
         while y < this.height {
             let row = this.row_view(y)
-            if level == 0 {
+            if effective == PngFilter.none {
                 best[0] = 0
                 mem.copy(row, best.view(1, stride))
-                compressor.write(best) !>
             } else {
                 let prev = y > 0 ? this.row_view(y - 1) : empty_row
-                select_png_filter(row, prev, c, best, cand)
-                compressor.write(best) !>
+                if effective == PngFilter.adaptive {
+                    select_png_filter(row, prev, c, best, cand)
+                } else {
+                    apply_png_filter(row, prev, c, effective, best)
+                }
             }
+            compressor.write(best) !>
             y++
         }
         compressor.close() !>
@@ -86,17 +98,63 @@ extend Image {
     }
 }
 
+fn put_u32_be(buf: local mut &[u8], at: uint, v: u32) $inline {
+    buf[at] = ((v >> 24) & 0xff).to(u8)
+    buf[at + 1] = ((v >> 16) & 0xff).to(u8)
+    buf[at + 2] = ((v >> 8) & 0xff).to(u8)
+    buf[at + 3] = (v & 0xff).to(u8)
+}
+
 fn write_png_chunk_to(out: io.Writer, type: String, data: local &[u8]) uint !io.IoError {
-    let head = ByteBuffer.new(8)
-    head.write_u32_be(data.length.to(u32))
-    head.write(type)
+    let head: [u8 x 8] = { 0... }
+    put_u32_be(head, 0, data.length.to(u32))
+    head[4] = type[0]; head[5] = type[1]; head[6] = type[2]; head[7] = type[3]
     let written = write_all(out, head) !>
     if data.length > 0 : written += write_all(out, data) !>
     let crc = compress.crc32(data, compress.crc32(type))
-    let tail = ByteBuffer.new(4)
-    tail.write_u32_be(crc)
+    let tail: [u8 x 4] = { 0... }
+    put_u32_be(tail, 0, crc)
     written += write_all(out, tail) !>
     return written
+}
+
+fn apply_png_filter(row: local &[u8], prev: local &[u8], bpp: uint, filter: PngFilter, out: local mut &[u8]) {
+    let stride = row.length
+    if filter == PngFilter.sub {
+        out[0] = 1
+        let x: uint = 0
+        while x < stride {
+            let a: u8 = x >= bpp ? row[x - bpp] : 0
+            out[x + 1] = row[x] - a
+            x++
+        }
+    } else if filter == PngFilter.up {
+        out[0] = 2
+        let x: uint = 0
+        while x < stride {
+            out[x + 1] = row[x] - prev[x]
+            x++
+        }
+    } else if filter == PngFilter.average {
+        out[0] = 3
+        let x: uint = 0
+        while x < stride {
+            let a: uint = x >= bpp ? row[x - bpp].to(uint) : 0
+            let b: uint = prev[x].to(uint)
+            out[x + 1] = row[x] - ((a + b) >> 1).to(u8)
+            x++
+        }
+    } else {
+        out[0] = 4
+        let x: uint = 0
+        while x < stride {
+            let a: uint = x >= bpp ? row[x - bpp].to(uint) : 0
+            let b: uint = prev[x].to(uint)
+            let c: uint = x >= bpp ? prev[x - bpp].to(uint) : 0
+            out[x + 1] = row[x] - paeth(a, b, c).to(u8)
+            x++
+        }
+    }
 }
 
 // Evaluates all five PNG row filters and writes the one with lowest sum of absolute
@@ -215,8 +273,12 @@ fn signed_abs_u8(v: u8) uint $inline {
     let bit_depth: u8 = 0
     let color_type: u8 = 0
     let interlace: u8 = 0
-    let palette: ?String = null
-    let trns: ?String = null
+    let has_palette = false
+    let pal_start: uint = 0
+    let pal_len: uint = 0
+    let has_trns = false
+    let trns_start: uint = 0
+    let trns_len: uint = 0
     let first_idat_start: uint = 0
     let first_idat_len: uint = 0
     let idat_count: uint = 0
@@ -226,12 +288,12 @@ fn signed_abs_u8(v: u8) uint $inline {
     while !seen_end {
         if pos + 12 > data.length : throw .invalid("Truncated chunk")
         let length = read_u32_be(data, pos).to(uint)
-        let type = data.view(pos + 4, 4).to_string()
-        if pos + 12 + length > data.length : throw .invalid("Truncated " + type + " chunk")
+        let type = data.view(pos + 4, 4)
+        if pos + 12 + length > data.length : throw .invalid("Truncated " + type.to_string() + " chunk")
         let body = data.view(pos + 8, length)
         let crc = read_u32_be(data, pos + 8 + length)
-        if crc != compress.crc32(body, compress.crc32(type)) : throw .invalid("Bad CRC in " + type + " chunk")
-        if type == "IHDR" {
+        if crc != compress.crc32(body, compress.crc32(type)) : throw .invalid("Bad CRC in " + type.to_string() + " chunk")
+        if mem.equals(type, "IHDR") {
             if seen_header : throw .invalid("Duplicate IHDR chunk")
             if length != 13 : throw .invalid("IHDR chunk has the wrong size")
             width = read_u32_be(body, 0).to(uint)
@@ -241,12 +303,16 @@ fn signed_abs_u8(v: u8) uint $inline {
             if body[10] != 0 || body[11] != 0 : throw .invalid("Unknown compression or filter method")
             interlace = body[12]
             seen_header = true
-        } else if type == "PLTE" {
+        } else if mem.equals(type, "PLTE") {
             if length == 0 || length % 3 != 0 || length > 768 : throw .invalid("PLTE chunk has an invalid size")
-            palette = body.to_string()
-        } else if type == "tRNS" {
-            trns = body.to_string()
-        } else if type == "IDAT" {
+            has_palette = true
+            pal_start = pos + 8
+            pal_len = length
+        } else if mem.equals(type, "tRNS") {
+            has_trns = true
+            trns_start = pos + 8
+            trns_len = length
+        } else if mem.equals(type, "IDAT") {
             if idat_count == 0 {
                 first_idat_start = pos + 8
                 first_idat_len = length
@@ -260,7 +326,7 @@ fn signed_abs_u8(v: u8) uint $inline {
                 if isset(b) : b.write(body)
             }
             idat_count++
-        } else if type == "IEND" {
+        } else if mem.equals(type, "IEND") {
             seen_end = true
         }
         // Ancillary chunks (text, gamma, ...) are skipped
@@ -276,14 +342,14 @@ fn signed_abs_u8(v: u8) uint $inline {
     let out_channels: u8 = 0
     if color_type == 0 {
         samples = 1
-        out_channels = isset(trns) ? 4 : 1
+        out_channels = has_trns ? 4 : 1
     } else if color_type == 2 {
         samples = 3
-        out_channels = isset(trns) ? 4 : 3
+        out_channels = has_trns ? 4 : 3
     } else if color_type == 3 {
         samples = 1
-        if !isset(palette) : throw .invalid("Palette image without a PLTE chunk")
-        out_channels = isset(trns) ? 4 : 3
+        if !has_palette : throw .invalid("Palette image without a PLTE chunk")
+        out_channels = has_trns ? 4 : 3
     } else if color_type == 4 {
         samples = 2
         out_channels = 4
@@ -328,6 +394,8 @@ fn signed_abs_u8(v: u8) uint $inline {
     let curr_row = [u8]{ 0 x max_stride }
     let expanded = interlace == 1 ? [u8]{ 0 x width * out_channels.to(uint) } : [u8]{ 0 x 0 }
 
+    let palette = has_palette ? data.view(pal_start, pal_len) : data.view(0, 0)
+    let trns = has_trns ? data.view(trns_start, trns_len) : data.view(0, 0)
     let offset: uint = 0
     pass = 0
     while pass < passes {
@@ -362,7 +430,7 @@ fn signed_abs_u8(v: u8) uint $inline {
 }
 
 // Adam7 pass origins and steps: x start, y start, x step, y step
-global adam7: Array[u8] (Array[u8]{ 0, 0, 8, 8, 4, 0, 8, 8, 0, 4, 4, 8, 2, 0, 4, 4, 0, 2, 2, 4, 1, 0, 2, 2, 0, 1, 1, 2 })
+@shared adam7: [u8 x 28] (.{ 0, 0, 8, 8, 4, 0, 8, 8, 0, 4, 4, 8, 2, 0, 4, 4, 0, 2, 2, 4, 1, 0, 2, 2, 0, 1, 1, 2 })
 
 // Pixels (columns or rows) an interlace pass holds along one axis of `length`
 fn pass_size(length: uint, pass: uint, horizontal: bool, interlaced: bool) uint {
@@ -472,7 +540,7 @@ fn sample(row: local &[u8], index: uint, bit_depth: u8) u8 {
     return (raw * 255 / ((1 << depth) - 1)).to(u8)
 }
 
-fn expand_row(row: local &[u8], dst: local mut &[u8], width: uint, color_type: u8, bit_depth: u8, channels: u8, palette: ?String, trns: ?String) {
+fn expand_row(row: local &[u8], dst: local mut &[u8], width: uint, color_type: u8, bit_depth: u8, channels: u8, palette: local &[u8], trns: local &[u8]) {
     let c = channels.to(uint)
     let x: uint = 0
     while x < width {
@@ -498,14 +566,12 @@ fn expand_row(row: local &[u8], dst: local mut &[u8], width: uint, color_type: u
             let bit = x * depth
             let byte = row[bit / 8].to(uint)
             let index = bit_depth == 8 ? byte : (byte >> (8 - depth - (bit % 8))) & ((1 << depth) - 1)
-            let pal = palette ?? ""
             let p = index * 3
-            dst[at] = p + 2 < pal.bytes ? pal[p] : 0
-            dst[at + 1] = p + 2 < pal.bytes ? pal[p + 1] : 0
-            dst[at + 2] = p + 2 < pal.bytes ? pal[p + 2] : 0
+            dst[at] = p + 2 < palette.length ? palette[p] : 0
+            dst[at + 1] = p + 2 < palette.length ? palette[p + 1] : 0
+            dst[at + 2] = p + 2 < palette.length ? palette[p + 2] : 0
             if c == 4 {
-                let t = trns ?? ""
-                dst[at + 3] = index < t.bytes ? t[index] : 255
+                dst[at + 3] = index < trns.length ? trns[index] : 255
             }
         } else if color_type == 4 {
             let step: uint = bit_depth == 16 ? 4 : 2
@@ -528,10 +594,9 @@ fn expand_row(row: local &[u8], dst: local mut &[u8], width: uint, color_type: u
 }
 
 // The alpha of a gray sample against a `tRNS` chunk naming one transparent gray level
-fn gray_alpha(row: local &[u8], x: uint, bit_depth: u8, trns: ?String) u8 {
-    let t = trns ?? ""
-    if t.bytes < 2 : return 255
-    let key = (t[0].to(uint) << 8) | t[1].to(uint)
+fn gray_alpha(row: local &[u8], x: uint, bit_depth: u8, trns: local &[u8]) u8 {
+    if trns.length < 2 : return 255
+    let key = (trns[0].to(uint) << 8) | trns[1].to(uint)
     let value: uint = 0
     if bit_depth == 16 : value = (row[x * 2].to(uint) << 8) | row[x * 2 + 1].to(uint)
     else if bit_depth == 8 : value = row[x].to(uint)
@@ -543,12 +608,11 @@ fn gray_alpha(row: local &[u8], x: uint, bit_depth: u8, trns: ?String) u8 {
     return value == key ? 0 : 255
 }
 
-fn rgb_alpha(row: local &[u8], base: uint, stride: uint, trns: ?String) u8 {
-    let t = trns ?? ""
-    if t.bytes < 6 : return 255
+fn rgb_alpha(row: local &[u8], base: uint, stride: uint, trns: local &[u8]) u8 {
+    if trns.length < 6 : return 255
     let k: uint = 0
     while k < 3 {
-        let key = (t[k * 2].to(uint) << 8) | t[k * 2 + 1].to(uint)
+        let key = (trns[k * 2].to(uint) << 8) | trns[k * 2 + 1].to(uint)
         let value = stride == 2 ? ((row[base + k * 2].to(uint) << 8) | row[base + k * 2 + 1].to(uint)) : row[base + k].to(uint)
         if value != key : return 255
         k++

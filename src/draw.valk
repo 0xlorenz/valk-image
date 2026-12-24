@@ -1,0 +1,370 @@
+use valk.math
+
+/// Blending mode for `Image.composite`.
++ enum BlendMode {
+    src_over
+    copy
+    multiply
+    screen
+    overlay
+    darken
+    lighten
+    add
+    difference
+}
+
+extend Image {
+    /// Composites `src` onto this image at `(x, y)` in place using `mode` and `opacity` (`0.0..1.0`),
+    /// clipping to the image bounds.
+    + fn composite(src: Image, x: int, y: int, mode: BlendMode (BlendMode.src_over), opacity: f32 (1.0)) {
+        if opacity <= 0.0 : return
+        let op = opacity > 1.0 ? 1.0 : opacity
+        if op >= 1.0 {
+            if mode == BlendMode.src_over {
+                this.blit(src, x, y, true)
+                return
+            }
+            if mode == BlendMode.copy {
+                this.blit(src, x, y, false)
+                return
+            }
+        }
+        if x >= this.width.to(int) || y >= this.height.to(int) : return
+        let src_x0: uint = x < 0 ? (0 - x).to(uint) : 0
+        let src_y0: uint = y < 0 ? (0 - y).to(uint) : 0
+        if src_x0 >= src.width || src_y0 >= src.height : return
+        let dst_x0: uint = x > 0 ? x.to(uint) : 0
+        let dst_y0: uint = y > 0 ? y.to(uint) : 0
+        let avail_w = this.width - dst_x0
+        let avail_h = this.height - dst_y0
+        let rem_w = src.width - src_x0
+        let rem_h = src.height - src_y0
+        let w = rem_w < avail_w ? rem_w : avail_w
+        let h = rem_h < avail_h ? rem_h : avail_h
+        let op_256 = math.round(op.to(float) * 256.0).to(uint)
+        let sc = src.channels.to(uint)
+        let dc = this.channels.to(uint)
+        let sp = src.pixels
+        let dp = this.pixels
+        let row: uint = 0
+        while row < h {
+            let srow = src.offset(src_x0, src_y0 + row)
+            let drow = this.offset(dst_x0, dst_y0 + row)
+            let col: uint = 0
+            while col < w {
+                let si = srow + col * sc
+                let di = drow + col * dc
+                let sr = sp[si].to(uint)
+                let sg = sc == 1 ? sr : sp[si + 1].to(uint)
+                let sb = sc == 1 ? sr : sp[si + 2].to(uint)
+                let raw_sa: uint = sc == 4 ? sp[si + 3].to(uint) : 255
+                let sa = (raw_sa * op_256 + 128) >> 8
+                if mode == BlendMode.copy {
+                    if dc == 1 {
+                        dp[di] = sc == 1 ? sr.to(u8) : ((sr * 299 + sg * 587 + sb * 114 + 500) / 1000).to(u8)
+                    } else {
+                        dp[di] = sr.to(u8)
+                        dp[di + 1] = sg.to(u8)
+                        dp[di + 2] = sb.to(u8)
+                        if dc == 4 : dp[di + 3] = sa.to(u8)
+                    }
+                    col++
+                    continue
+                }
+                if sa == 0 {
+                    col++
+                    continue
+                }
+                let inv_sa = 255 - sa
+                if dc == 1 {
+                    let sv = sc == 1 ? sr : (sr * 299 + sg * 587 + sb * 114 + 500) / 1000
+                    let dv = dp[di].to(uint)
+                    let bv = mode == BlendMode.src_over ? sv : blend_channel(mode, dv, sv)
+                    dp[di] = ((bv * sa + dv * inv_sa + 127) / 255).to(u8)
+                } else if dc == 3 {
+                    let dr = dp[di].to(uint)
+                    let dg = dp[di + 1].to(uint)
+                    let db = dp[di + 2].to(uint)
+                    let br = mode == BlendMode.src_over ? sr : blend_channel(mode, dr, sr)
+                    let bg = mode == BlendMode.src_over ? sg : blend_channel(mode, dg, sg)
+                    let bb = mode == BlendMode.src_over ? sb : blend_channel(mode, db, sb)
+                    dp[di] = ((br * sa + dr * inv_sa + 127) / 255).to(u8)
+                    dp[di + 1] = ((bg * sa + dg * inv_sa + 127) / 255).to(u8)
+                    dp[di + 2] = ((bb * sa + db * inv_sa + 127) / 255).to(u8)
+                } else {
+                    let dr = dp[di].to(uint)
+                    let dg = dp[di + 1].to(uint)
+                    let db = dp[di + 2].to(uint)
+                    let da = dp[di + 3].to(uint)
+                    let da_inv = da * inv_sa
+                    let out_a_255 = sa * 255 + da_inv
+                    if out_a_255 == 0 {
+                        dp[di] = 0; dp[di + 1] = 0; dp[di + 2] = 0; dp[di + 3] = 0
+                    } else if mode == BlendMode.src_over {
+                        let half = out_a_255 / 2
+                        let sa_255 = sa * 255
+                        dp[di] = ((sr * sa_255 + dr * da_inv + half) / out_a_255).to(u8)
+                        dp[di + 1] = ((sg * sa_255 + dg * da_inv + half) / out_a_255).to(u8)
+                        dp[di + 2] = ((sb * sa_255 + db * da_inv + half) / out_a_255).to(u8)
+                        dp[di + 3] = ((out_a_255 + 127) / 255).to(u8)
+                    } else {
+                        let br = blend_channel(mode, dr, sr)
+                        let bg = blend_channel(mode, dg, sg)
+                        let bb = blend_channel(mode, db, sb)
+                        let sa_da = sa * da
+                        let sa_inv_da = sa * (255 - da)
+                        let half = out_a_255 / 2
+                        dp[di] = ((sr * sa_inv_da + dr * da_inv + br * sa_da + half) / out_a_255).to(u8)
+                        dp[di + 1] = ((sg * sa_inv_da + dg * da_inv + bg * sa_da + half) / out_a_255).to(u8)
+                        dp[di + 2] = ((sb * sa_inv_da + db * da_inv + bb * sa_da + half) / out_a_255).to(u8)
+                        dp[di + 3] = ((out_a_255 + 127) / 255).to(u8)
+                    }
+                }
+                col++
+            }
+            row++
+        }
+    }
+
+    /// Plots a single pixel at `(x, y)` with `color`, safely ignoring out-of-bounds coordinates.
+    ///
+    /// When `blend` is true (default) and `color` has alpha `< 255`, composites using source-over.
+    + fn draw_pixel(x: int, y: int, color: local &[u8], blend: bool (true)) {
+        if x < 0 || y < 0 || x >= this.width.to(int) || y >= this.height.to(int) : return
+        let px: [u8 x 4] = { 0... }
+        resolve_color(color, this.channels, px)
+        let alpha: uint = color.length == 0 ? 0 : (color.length == 2 ? color[1].to(uint) : (color.length >= 4 ? color[3].to(uint) : 255))
+        plot_resolved(this, x.to(uint), y.to(uint), px, alpha, blend)
+    }
+
+    /// Draws a 1-pixel line from `(x0, y0)` to `(x1, y1)` in place, clipped to the image bounds.
+    + fn draw_line(x0: int, y0: int, x1: int, y1: int, color: local &[u8], blend: bool (true)) {
+        let max_x = this.width.to(int) - 1
+        let max_y = this.height.to(int) - 1
+        let cx0 = x0
+        let cy0 = y0
+        let cx1 = x1
+        let cy1 = y1
+        // Cohen-Sutherland clip
+        let code0 = outcode(cx0, cy0, max_x, max_y)
+        let code1 = outcode(cx1, cy1, max_x, max_y)
+        while true {
+            if (code0 | code1) == 0 : break
+            if (code0 & code1) != 0 : return
+            let out = code0 != 0 ? code0 : code1
+            let nx: int = 0
+            let ny: int = 0
+            if (out & 8) != 0 {
+                nx = cx0 + (cx1 - cx0) * (max_y - cy0) / (cy1 - cy0)
+                ny = max_y
+            } else if (out & 4) != 0 {
+                nx = cx0 + (cx1 - cx0) * (0 - cy0) / (cy1 - cy0)
+                ny = 0
+            } else if (out & 2) != 0 {
+                ny = cy0 + (cy1 - cy0) * (max_x - cx0) / (cx1 - cx0)
+                nx = max_x
+            } else {
+                ny = cy0 + (cy1 - cy0) * (0 - cx0) / (cx1 - cx0)
+                nx = 0
+            }
+            if out == code0 {
+                cx0 = nx; cy0 = ny
+                code0 = outcode(cx0, cy0, max_x, max_y)
+            } else {
+                cx1 = nx; cy1 = ny
+                code1 = outcode(cx1, cy1, max_x, max_y)
+            }
+        }
+
+        let px: [u8 x 4] = { 0... }
+        resolve_color(color, this.channels, px)
+        let alpha: uint = color.length == 0 ? 0 : (color.length == 2 ? color[1].to(uint) : (color.length >= 4 ? color[3].to(uint) : 255))
+
+        let dx = cx1 >= cx0 ? cx1 - cx0 : cx0 - cx1
+        let dy = cy1 >= cy0 ? cy1 - cy0 : cy0 - cy1
+        let sx: int = cx0 < cx1 ? 1 : -1
+        let sy: int = cy0 < cy1 ? 1 : -1
+        let err = dx - dy
+        let x = cx0
+        let y = cy0
+        while true {
+            plot_resolved(this, x.to(uint), y.to(uint), px, alpha, blend)
+            if x == cx1 && y == cy1 : break
+            let e2 = err * 2
+            if e2 > 0 - dy {
+                err -= dy
+                x += sx
+            }
+            if e2 < dx {
+                err += dx
+                y += sy
+            }
+        }
+    }
+
+    /// Draws the outline of rectangle `(x, y, width, height)` with stroke `thickness` in place,
+    /// clipping to the image bounds.
+    + fn draw_rect(x: int, y: int, width: uint, height: uint, color: local &[u8], thickness: uint (1), blend: bool (true)) {
+        if width == 0 || height == 0 || thickness == 0 : return
+        let px: [u8 x 4] = { 0... }
+        resolve_color(color, this.channels, px)
+        let alpha: uint = color.length == 0 ? 0 : (color.length == 2 ? color[1].to(uint) : (color.length >= 4 ? color[3].to(uint) : 255))
+        let t = thickness
+        if t * 2 >= width || t * 2 >= height {
+            fill_rect_clipped(this, x, y, width, height, px, alpha, blend)
+            return
+        }
+        // Top and bottom bands (full width)
+        fill_rect_clipped(this, x, y, width, t, px, alpha, blend)
+        fill_rect_clipped(this, x, y + (height - t).to(int), width, t, px, alpha, blend)
+        // Left and right bands (between top and bottom, no double-blending corners)
+        let mid_h = height - t * 2
+        fill_rect_clipped(this, x, y + t.to(int), t, mid_h, px, alpha, blend)
+        fill_rect_clipped(this, x + (width - t).to(int), y + t.to(int), t, mid_h, px, alpha, blend)
+    }
+
+    /// Draws a circle outline centered at `(cx, cy)` with `radius` in place, clipped to the image.
+    + fn draw_circle(cx: int, cy: int, radius: uint, color: local &[u8], blend: bool (true)) {
+        let px: [u8 x 4] = { 0... }
+        resolve_color(color, this.channels, px)
+        let alpha: uint = color.length == 0 ? 0 : (color.length == 2 ? color[1].to(uint) : (color.length >= 4 ? color[3].to(uint) : 255))
+        if radius == 0 {
+            plot_clipped(this, cx, cy, px, alpha, blend)
+            return
+        }
+        let x: int = radius.to(int)
+        let y: int = 0
+        let err: int = 1 - x
+        while x >= y {
+            plot_clipped(this, cx + x, cy + y, px, alpha, blend)
+            plot_clipped(this, cx - x, cy + y, px, alpha, blend)
+            if y != 0 {
+                plot_clipped(this, cx + x, cy - y, px, alpha, blend)
+                plot_clipped(this, cx - x, cy - y, px, alpha, blend)
+            }
+            if x != y {
+                plot_clipped(this, cx + y, cy + x, px, alpha, blend)
+                plot_clipped(this, cx + y, cy - x, px, alpha, blend)
+                if y != 0 {
+                    plot_clipped(this, cx - y, cy + x, px, alpha, blend)
+                    plot_clipped(this, cx - y, cy - x, px, alpha, blend)
+                }
+            }
+            y++
+            if err < 0 {
+                err += 2 * y + 1
+            } else {
+                x--
+                err += 2 * (y - x) + 1
+            }
+        }
+    }
+
+    /// Draws a filled circle centered at `(cx, cy)` with `radius` in place, clipped to the image.
+    + fn fill_circle(cx: int, cy: int, radius: uint, color: local &[u8], blend: bool (true)) {
+        let px: [u8 x 4] = { 0... }
+        resolve_color(color, this.channels, px)
+        let alpha: uint = color.length == 0 ? 0 : (color.length == 2 ? color[1].to(uint) : (color.length >= 4 ? color[3].to(uint) : 255))
+        let r = radius.to(int)
+        let r2 = r * r
+        let y0 = cy - r < 0 ? 0 : cy - r
+        let y1 = cy + r >= this.height.to(int) ? this.height.to(int) - 1 : cy + r
+        let y = y0
+        while y <= y1 {
+            let dy = y - cy
+            let dx = math.floor(math.sqrt((r2 - dy * dy).to(float))).to(int)
+            let x0 = cx - dx < 0 ? 0 : cx - dx
+            let x1 = cx + dx >= this.width.to(int) ? this.width.to(int) - 1 : cx + dx
+            let x = x0
+            while x <= x1 {
+                plot_resolved(this, x.to(uint), y.to(uint), px, alpha, blend)
+                x++
+            }
+            y++
+        }
+    }
+}
+
+fn blend_channel(mode: BlendMode, dst: uint, src: uint) uint $inline {
+    if mode == BlendMode.multiply : return (dst * src + 127) / 255
+    if mode == BlendMode.screen : return 255 - ((255 - dst) * (255 - src) + 127) / 255
+    if mode == BlendMode.overlay {
+        if dst < 128 : return (2 * dst * src + 127) / 255
+        return 255 - (2 * (255 - dst) * (255 - src) + 127) / 255
+    }
+    if mode == BlendMode.darken : return dst < src ? dst : src
+    if mode == BlendMode.lighten : return dst > src ? dst : src
+    if mode == BlendMode.add : return dst + src > 255 ? 255 : dst + src
+    if mode == BlendMode.difference : return dst > src ? dst - src : src - dst
+    return src
+}
+
+fn outcode(x: int, y: int, max_x: int, max_y: int) uint $inline {
+    let code: uint = 0
+    if x < 0 : code = code | 1
+    else if x > max_x : code = code | 2
+    if y < 0 : code = code | 4
+    else if y > max_y : code = code | 8
+    return code
+}
+
+fn plot_clipped(img: Image, x: int, y: int, px: local &[u8], alpha: uint, blend: bool) $inline {
+    if x < 0 || y < 0 || x >= img.width.to(int) || y >= img.height.to(int) : return
+    plot_resolved(img, x.to(uint), y.to(uint), px, alpha, blend)
+}
+
+fn fill_rect_clipped(img: Image, x: int, y: int, width: uint, height: uint, px: local &[u8], alpha: uint, blend: bool) {
+    let x0 = x < 0 ? 0 : x
+    let y0 = y < 0 ? 0 : y
+    let x1 = x + width.to(int)
+    let y1 = y + height.to(int)
+    if x1 > img.width.to(int) : x1 = img.width.to(int)
+    if y1 > img.height.to(int) : y1 = img.height.to(int)
+    if x0 >= x1 || y0 >= y1 : return
+    let ry = y0
+    while ry < y1 {
+        let rx = x0
+        while rx < x1 {
+            plot_resolved(img, rx.to(uint), ry.to(uint), px, alpha, blend)
+            rx++
+        }
+        ry++
+    }
+}
+
+fn plot_resolved(img: Image, x: uint, y: uint, px: local &[u8], alpha: uint, blend: bool) $inline {
+    let dc = img.channels.to(uint)
+    let dp = img.pixels
+    let at = img.offset(x, y)
+    if !blend || alpha == 255 {
+        let k: uint = 0
+        while k < dc {
+            dp[at + k] = px[k]
+            k++
+        }
+        return
+    }
+    if alpha == 0 : return
+    let inv = 255 - alpha
+    if dc == 1 {
+        dp[at] = ((px[0].to(uint) * alpha + dp[at].to(uint) * inv + 127) / 255).to(u8)
+    } else if dc == 3 {
+        dp[at] = ((px[0].to(uint) * alpha + dp[at].to(uint) * inv + 127) / 255).to(u8)
+        dp[at + 1] = ((px[1].to(uint) * alpha + dp[at + 1].to(uint) * inv + 127) / 255).to(u8)
+        dp[at + 2] = ((px[2].to(uint) * alpha + dp[at + 2].to(uint) * inv + 127) / 255).to(u8)
+    } else {
+        let da = dp[at + 3].to(uint)
+        let da_inv = da * inv
+        let out_a_255 = alpha * 255 + da_inv
+        if out_a_255 == 0 {
+            dp[at] = 0; dp[at + 1] = 0; dp[at + 2] = 0; dp[at + 3] = 0
+        } else {
+            let half = out_a_255 / 2
+            let sa_255 = alpha * 255
+            dp[at] = ((px[0].to(uint) * sa_255 + dp[at].to(uint) * da_inv + half) / out_a_255).to(u8)
+            dp[at + 1] = ((px[1].to(uint) * sa_255 + dp[at + 1].to(uint) * da_inv + half) / out_a_255).to(u8)
+            dp[at + 2] = ((px[2].to(uint) * sa_255 + dp[at + 2].to(uint) * da_inv + half) / out_a_255).to(u8)
+            dp[at + 3] = ((out_a_255 + 127) / 255).to(u8)
+        }
+    }
+}

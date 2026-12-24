@@ -1,0 +1,204 @@
+use image
+
+test "Geometry & Alpha: transpose, pad, premultiply_alpha and unpremultiply_alpha" {
+    let img = image.Image.new(3, 2, 3) !!
+    let y: uint = 0
+    while y < 2 {
+        let x: uint = 0
+        while x < 3 {
+            img.set_pixel(x, y, .{ (x * 10 + y).to(u8), (y * 20).to(u8), 99 })
+            x++
+        }
+        y++
+    }
+    let tr = img.transpose()
+    assert(tr.width == 2 && tr.height == 3)
+    assert(tr.get(0, 0, 0) == 0 && tr.get(1, 0, 0) == 1 && tr.get(0, 2, 0) == 20 && tr.get(1, 2, 0) == 21)
+    assert(tr.transpose().equals(img))
+
+    // pad
+    let padded = img.pad(1, 2, 3, 4, .{ 200, 150, 100 }) !!
+    assert(padded.width == 9 && padded.height == 6)
+    assert(padded.get(0, 0, 0) == 200 && padded.get(0, 0, 1) == 150 && padded.get(0, 0, 2) == 100)
+    assert(padded.get(4, 1, 0) == img.get(0, 0, 0) && padded.get(6, 2, 0) == img.get(2, 1, 0))
+    assert(padded.get(8, 5, 0) == 200)
+    assert((img.pad(0, 0, 0, 0) !!).equals(img))
+    let pad_big = false
+    img.pad(0, image.MAX_PIXELS + 1, 0, 0) ! {
+        assert(E is .too_large)
+        pad_big = true
+    }
+    assert(pad_big)
+
+    // premultiply_alpha / unpremultiply_alpha
+    let rgba = image.Image.new(3, 1, 4) !!
+    rgba.set_pixel(0, 0, .{ 200, 100, 50, 0 })
+    rgba.set_pixel(1, 0, .{ 200, 100, 50, 128 })
+    rgba.set_pixel(2, 0, .{ 200, 100, 50, 255 })
+    let pm = rgba.premultiply_alpha()
+    assert(pm.get(0, 0, 0) == 0 && pm.get(0, 0, 3) == 0)
+    assert(pm.get(1, 0, 0) == 100 && pm.get(1, 0, 1) == 50 && pm.get(1, 0, 2) == 25 && pm.get(1, 0, 3) == 128)
+    assert(pm.get(2, 0, 0) == 200 && pm.get(2, 0, 3) == 255)
+    let upm = pm.unpremultiply_alpha()
+    assert(upm.get(0, 0, 0) == 0 && upm.get(0, 0, 3) == 0)
+    assert(upm.get(1, 0, 0) >= 198 && upm.get(1, 0, 0) <= 201 && upm.get(1, 0, 3) == 128)
+    assert(upm.get(2, 0, 0) == 200 && upm.get(2, 0, 3) == 255)
+
+    // Non-RGBA no-op
+    let rgb_pm = img.premultiply_alpha()
+    assert(rgb_pm.equals(img))
+}
+
+test "Resizer: reusable scratch buffers & cached weights match Image.resize exactly" {
+    let resizer = image.Resizer.new()
+    let photo = image.decode_png(asset("photo.png")) !!
+    let gray = photo.to_gray()
+    let rgba = photo.to_rgba()
+    rgba.set(5, 5, 100, 3)
+
+    let filters = Array[image.Filter]{ image.Filter.nearest, image.Filter.box, image.Filter.bilinear, image.Filter.bicubic, image.Filter.lanczos }
+    each filters as f {
+        let a = resizer.resize(photo, 20, 15, f) !!
+        let b = photo.resize(20, 15, f) !!
+        assert(a.equals(b))
+        // Second call with same dimensions reuses cached weights
+        let a2 = resizer.resize(photo, 20, 15, f) !!
+        assert(a2.equals(b))
+
+        // RGBA two-pass and single-axis
+        let ra = resizer.resize(rgba, 21, 14, f) !!
+        assert(ra.equals(rgba.resize(21, 14, f) !!))
+        let rw = resizer.resize(rgba, 21, rgba.height, f) !!
+        assert(rw.equals(rgba.resize(21, rgba.height, f) !!))
+        let rh = resizer.resize(rgba, rgba.width, 14, f) !!
+        assert(rh.equals(rgba.resize(rgba.width, 14, f) !!))
+
+        // Gray resize_into
+        let dst = image.Image.new(12, 19, 1) !!
+        resizer.resize_into(gray, dst, f) !!
+        assert(dst.equals(gray.resize(12, 19, f) !!))
+    }
+
+    resizer.reset()
+    let after_reset = resizer.resize(photo, 15, 11, image.Filter.lanczos) !!
+    assert(after_reset.equals(photo.resize(15, 11, image.Filter.lanczos) !!))
+}
+
+test "Color adjustments: grayscale, invert, brightness, contrast, gamma, threshold, sepia, saturate, hue_rotate" {
+    let rgba = image.Image.new(2, 1, 4) !!
+    rgba.set_pixel(0, 0, .{ 200, 100, 50, 180 })
+    rgba.set_pixel(1, 0, .{ 20, 40, 220, 90 })
+
+    // grayscale preserves channels & alpha
+    let gs = rgba.grayscale()
+    assert(gs.channels == 4 && gs.get(0, 0, 3) == 180 && gs.get(1, 0, 3) == 90)
+    assert(gs.get(0, 0, 0) == gs.get(0, 0, 1) && gs.get(0, 0, 1) == gs.get(0, 0, 2))
+    assert(gs.get(0, 0, 0) == rgba.to_gray().get(0, 0))
+
+    // invert preserves alpha; double invert is identity
+    let inv = rgba.invert()
+    assert(inv.get(0, 0, 0) == 55 && inv.get(0, 0, 1) == 155 && inv.get(0, 0, 2) == 205 && inv.get(0, 0, 3) == 180)
+    assert(inv.invert().equals(rgba))
+
+    // brightness
+    let br = rgba.brightness(50)
+    assert(br.get(0, 0, 0) == 250 && br.get(0, 0, 1) == 150 && br.get(0, 0, 2) == 100 && br.get(0, 0, 3) == 180)
+    let dk = rgba.brightness(-100)
+    assert(dk.get(0, 0, 0) == 100 && dk.get(0, 0, 1) == 0 && dk.get(0, 0, 2) == 0 && dk.get(0, 0, 3) == 180)
+
+    // contrast
+    assert(rgba.contrast(1.0).equals(rgba))
+    let flat_mid = rgba.contrast(0.0)
+    assert(flat_mid.get(0, 0, 0) == 128 && flat_mid.get(1, 0, 2) == 128 && flat_mid.get(0, 0, 3) == 180)
+
+    // gamma > 1 brightens midtones, < 1 darkens midtones
+    let mid = image.Image.new(1, 1, 3) !!
+    mid.set_pixel(0, 0, .{ 128, 128, 128 })
+    assert(mid.gamma(2.2).get(0, 0, 0) > 128)
+    assert(mid.gamma(0.5).get(0, 0, 0) < 128)
+    assert(mid.gamma(0.0).equals(mid))
+
+    // threshold
+    let th = rgba.threshold(100)
+    // pixel 0 luma ~= 124 >= 100 -> 255; pixel 1 luma ~= 55 < 100 -> 0
+    assert(th.get(0, 0, 0) == 255 && th.get(0, 0, 3) == 180)
+    assert(th.get(1, 0, 0) == 0 && th.get(1, 0, 3) == 90)
+
+    // sepia: red > green > blue for neutral gray, amount=0 unchanged
+    let neu = image.Image.new(1, 1, 4) !!
+    neu.set_pixel(0, 0, .{ 128, 128, 128, 200 })
+    let sep = neu.sepia(1.0)
+    assert(sep.get(0, 0, 0) > sep.get(0, 0, 1) && sep.get(0, 0, 1) > sep.get(0, 0, 2) && sep.get(0, 0, 3) == 200)
+    assert(neu.sepia(0.0).equals(neu))
+
+    // saturate: factor=0 matches grayscale, factor=1 unchanged
+    assert(rgba.saturate(1.0).equals(rgba))
+    assert(rgba.saturate(0.0).equals(gs, 1))
+
+    // hue_rotate: 360 deg returns original within rounding, 120 deg rotates red towards green
+    assert(rgba.hue_rotate(360.0).equals(rgba, 1))
+    let red = image.Image.new(1, 1, 3) !!
+    red.set_pixel(0, 0, .{ 255, 0, 0 })
+    let rot120 = red.hue_rotate(120.0)
+    assert(rot120.get(0, 0, 1) > rot120.get(0, 0, 0) && rot120.get(0, 0, 1) > rot120.get(0, 0, 2))
+}
+
+test "Spatial filters: blur_box, blur (Gaussian), sharpen, and convolve" {
+    // Flat image stays exact under box blur and Gaussian blur
+    let flat = image.Image.new(11, 9, 3) !!
+    flat.fill(.{ 77, 144, 211 })
+    assert(flat.blur_box(3).equals(flat))
+    assert(flat.blur(2.0).equals(flat))
+    assert(flat.blur_box(0).equals(flat))
+    assert(flat.blur(0.0).equals(flat))
+
+    // Impulse blurs symmetrically around center
+    let dot = image.Image.new(11, 11, 1) !!
+    dot.set(5, 5, 255)
+    let gb = dot.blur(1.5)
+    assert(gb.get(5, 5) > gb.get(4, 5) && gb.get(4, 5) == gb.get(6, 5) && gb.get(5, 4) == gb.get(5, 6))
+    let bb = dot.blur_box(2)
+    assert(bb.get(5, 5) > 0 && bb.get(4, 5) == bb.get(6, 5) && bb.get(5, 4) == bb.get(5, 6))
+
+    // RGBA blur premultiplies alpha: white next to transparent black must not get dark fringes
+    let edge = image.Image.new(10, 10, 4) !!
+    edge.fill_rect(0, 0, 5, 10, .{ 255, 255, 255, 255 })
+    let edge_box = edge.blur_box(2)
+    let edge_gauss = edge.blur(1.5)
+    assert(edge_box.get(5, 5, 3) > 0 && edge_box.get(5, 5, 0) >= 253)
+    assert(edge_gauss.get(5, 5, 3) > 0 && edge_gauss.get(5, 5, 0) >= 253)
+
+    // Flat semi-transparent RGBA stays exact
+    let semi = image.Image.new(9, 7, 4) !!
+    semi.fill(.{ 200, 100, 50, 128 })
+    assert(semi.blur_box(2).equals(semi))
+    assert(semi.blur(1.2).equals(semi))
+
+    // blur_into / blur_box_into error on mismatched dst
+    let bad_dst = false
+    flat.blur_into(1.0, image.Image.new(5, 5, 3) !!) ! {
+        assert(E is .range)
+        bad_dst = true
+    }
+    assert(bad_dst)
+
+    // sharpen increases contrast across a step edge and preserves alpha
+    let step = image.Image.new(10, 1, 4) !!
+    step.fill_rect(0, 0, 5, 1, .{ 80, 80, 80, 200 })
+    step.fill_rect(5, 0, 5, 1, .{ 180, 180, 180, 200 })
+    let sharp = step.sharpen(1.5, 1.0, 0)
+    assert(sharp.get(4, 0, 0) < 80 && sharp.get(5, 0, 0) > 180 && sharp.get(4, 0, 3) == 200)
+    // High threshold skips sharpening
+    assert(step.sharpen(1.5, 1.0, 250).equals(step))
+
+    // convolve: identity kernel preserves pixels exactly, bad kernel throws range
+    let id_k = Array[float]{ 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 }
+    let photo = image.decode_png(asset("photo.png")) !!
+    assert((photo.convolve(id_k, 3, 3) !!).equals(photo))
+    let bad_k = false
+    photo.convolve(id_k, 2, 2) ! {
+        assert(E is .range)
+        bad_k = true
+    }
+    assert(bad_k)
+}
