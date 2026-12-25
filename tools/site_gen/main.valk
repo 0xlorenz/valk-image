@@ -832,7 +832,7 @@ fn gen_step_01_create(dir: String) {
 
     let panels = Array[Panel]{
         Panel { img: prim, label: "2D PRIMITIVES & ALPHA" },
-        Panel { img: scene_big, label: "PROCEDURAL GRADIENT SCENE", accent: true }
+        Panel { img: scene_big, label: "PROCEDURAL GRADIENT SCENE" }
     }
     let grid = compose_grid(panels, 2, 360, 220)
     save_png(dir, "step-01-create.png", grid)
@@ -869,7 +869,7 @@ fn gen_step_02_resize_crop(dir: String, scene: image.Image) {
         Panel { img: cov, label: "COVER(180,180)" },
         Panel { img: cont, label: "CONTAIN(180,180)" },
         Panel { img: zoomed, label: "CROP + RESIZE" },
-        Panel { img: split, label: "NEAREST/LANCZOS", accent: true }
+        Panel { img: split, label: "NEAREST/LANCZOS" }
     }
     let strip = compose_grid(panels, 4, 180, 180)
     save_png(dir, "step-02-resize-crop.png", strip)
@@ -955,7 +955,7 @@ fn gen_step_04_composite(dir: String, scene: image.Image) {
     p_dif.composite(overlay, 0, 0, image.BlendMode.difference, 0.85)
 
     let panels = Array[Panel]{
-        Panel { img: p_wm, label: "WATERMARK", accent: true },
+        Panel { img: p_wm, label: "WATERMARK" },
         Panel { img: p_mul, label: "MULTIPLY(0.85)" },
         Panel { img: p_scr, label: "SCREEN(0.72)" },
         Panel { img: p_dif, label: "DIFFERENCE(0.85)" }
@@ -1027,7 +1027,7 @@ fn gen_gallery_convolution(dir: String, scene: image.Image) {
         Panel { img: bbox, label: "BLUR_BOX(4)" },
         Panel { img: bgauss, label: "BLUR(3.5)" },
         Panel { img: sharp, label: "SHARPEN(2.6)" },
-        Panel { img: edges, label: "CONVOLVE (EDGES)", accent: true }
+        Panel { img: edges, label: "CONVOLVE (EDGES)" }
     }
     let strip = compose_grid(panels, 4, 210, 160)
     save_png(dir, "gallery-convolution.png", strip)
@@ -1138,7 +1138,7 @@ fn gen_gallery_analysis(dir: String, scene: image.Image) {
 
     let panels = Array[Panel]{
         Panel { img: swatch_card, label: "AVG & DOMINANT COLOR" },
-        Panel { img: hist_card, label: "HISTOGRAM() 256-BIN", accent: true },
+        Panel { img: hist_card, label: "HISTOGRAM() 256-BIN" },
         Panel { img: diff_vis, label: "DIFF() VS BLUR(2.5)" }
     }
     let strip = compose_grid(panels, 3, 268, 175)
