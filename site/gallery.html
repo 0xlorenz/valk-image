@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Operations Gallery — valk-image</title>
+  <meta name="description" content="Visual reference of valk-image operations — drawing, resizing, transforms, color filters, convolutions, blend modes, and histograms with copyable Valk code." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">Px</span>
+          <span>valk-image</span>
+          <span class="brand-ver">v0.4</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="tutorial.html">Tutorial</a>
+        <a href="gallery.html" class="active">Gallery</a>
+        <a href="https://github.com/0xlorenz/valk-image" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="tutorial.html#setup"><span class="step-n">0</span> Project Setup</a>
+        <a href="tutorial.html#step-1"><span class="step-n">1</span> Create, Draw &amp; Save</a>
+        <a href="tutorial.html#step-2"><span class="step-n">2</span> Resize, Cover &amp; Crop</a>
+        <a href="tutorial.html#step-3"><span class="step-n">3</span> Color &amp; Blur Filters</a>
+        <a href="tutorial.html#step-4"><span class="step-n">4</span> Compositing &amp; Watermarks</a>
+        <a href="tutorial.html#step-5"><span class="step-n">5</span> Thumbnail Pipeline</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Operations Gallery</div>
+        <a href="#drawing" class="active">2D Drawing &amp; Canvas</a>
+        <a href="#resize">Resize, Crop &amp; Filters</a>
+        <a href="#transforms">Rotation &amp; Flip</a>
+        <a href="#color-basic">Color Adjustments</a>
+        <a href="#color-tone">Hue, Saturation &amp; Gamma</a>
+        <a href="#convolution">Blur, Sharpen &amp; Convolve</a>
+        <a href="#compositing">Compositing &amp; Blend Modes</a>
+        <a href="#analysis">Analysis &amp; Histograms</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-image/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-image" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">OPERATIONS GALLERY</div>
+          <h1>Visual Operations Reference</h1>
+          <p>
+            Every image below is generated and processed live by <code>valk-image</code> via <code>make site-images</code>.
+            Jump directly to an operation from the sidebar, or filter by category below.
+          </p>
+        </div>
+
+        <div class="filter-bar" role="tablist" aria-label="Filter operations by category">
+          <button type="button" class="filter-btn active" data-filter="all">All (8)</button>
+          <button type="button" class="filter-btn" data-filter="geometry">Drawing &amp; Geometry</button>
+          <button type="button" class="filter-btn" data-filter="color">Color &amp; Tone</button>
+          <button type="button" class="filter-btn" data-filter="filters">Blur &amp; Convolve</button>
+          <button type="button" class="filter-btn" data-filter="composite">Blend &amp; Analysis</button>
+        </div>
+
+        <!-- 1. DRAWING -->
+        <section id="drawing" class="doc-section widget-item" data-cat="geometry">
+          <div class="section-heading">
+            <h2>2D Drawing &amp; Canvas Primitives</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/draw.valk" target="_blank" rel="noopener">src/draw.valk ↗</a>
+          </div>
+          <p>Clipped, alpha-aware drawing directly onto any 1, 3, or 4-channel <code>Image</code> with <code>draw_pixel</code>, <code>draw_line</code>, <code>draw_rect</code>, <code>draw_circle</code>, <code>fill_circle</code>, and <code>fill_rect</code>.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-01-create.png" alt="Alpha-blended circles, grid, rectangles, and procedural sunset canvas drawn with valk-image" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>2D Primitives</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let img = image.Image.new(360, 220, 4) !!
+img.fill(.{ 16, 20, 30, 255 })
+img.fill_circle(120, 102, 54, .{ 244, 72, 132, 175 })
+img.fill_circle(166, 102, 54, .{ 56, 212, 248, 175 })
+img.draw_rect(236, 36, 92, 62, .{ 122, 162, 247, 255 }, 2)
+img.draw_line(236, 124, 328, 184, .{ 249, 226, 175, 255 })</code></pre>
+          </div>
+        </section>
+
+        <!-- 2. RESIZE & CROP -->
+        <section id="resize" class="doc-section widget-item" data-cat="geometry">
+          <div class="section-heading">
+            <h2>Resize, Cover, Contain &amp; Crop</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/resize.valk" target="_blank" rel="noopener">src/resize.valk ↗</a>
+          </div>
+          <p>Premultiplied-alpha resampling with <code>Filter.nearest</code>, <code>box</code>, <code>bilinear</code>, <code>bicubic</code>, and <code>lanczos</code>, plus aspect-aware <code>fit</code>, <code>cover</code>, <code>contain</code>, <code>crop</code>, and reusable <code>Resizer</code>.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-02-resize-crop.png" alt="Comparison of cover, contain, crop + resize, and Nearest vs Lanczos upscaling" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Resize &amp; Crop</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let cov  = src.cover(156, 156, image.Filter.lanczos) !>
+let cont = src.contain(214, 156, .{ 24, 30, 46, 255 }) !>
+let crop = src.crop(116, 22, 112, 88) !>
+let up_n = crop.resize(214, 156, image.Filter.nearest) !>
+let up_l = crop.resize(214, 156, image.Filter.lanczos) !></code></pre>
+          </div>
+        </section>
+
+        <!-- 3. TRANSFORMS -->
+        <section id="transforms" class="doc-section widget-item" data-cat="geometry">
+          <div class="section-heading">
+            <h2>Rotation, Flip, Transpose &amp; Pad</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/image.valk" target="_blank" rel="noopener">src/image.valk ↗</a>
+          </div>
+          <p>Lossless 90&deg;/180&deg;/270&deg; rotations, horizontal and vertical mirroring (with zero-allocation <code>*_in_place</code> variants), matrix <code>transpose()</code>, and border extension with <code>pad()</code>.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/gallery-transforms.png" alt="Comparison of Original, flip_horizontal, rotate_90, and rotate_180" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Geometry Transforms</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let mirrored = src.flip_horizontal()
+let cw90     = src.rotate_90()
+let upside   = src.rotate_180()
+let diag     = src.transpose()
+let bordered = src.pad(8, 8, 8, 8, .{ 22, 26, 36, 255 }) !></code></pre>
+          </div>
+        </section>
+
+        <!-- 4. BASIC COLOR -->
+        <section id="color-basic" class="doc-section widget-item" data-cat="color">
+          <div class="section-heading">
+            <h2>Grayscale, Sepia, Brightness, Contrast &amp; Invert</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/filters.valk" target="_blank" rel="noopener">src/filters.valk ↗</a>
+          </div>
+          <p>LUT- and fixed-point-accelerated color adjustments that preserve alpha on RGBA images. Every method has a zero-allocation <code>*_in_place()</code> twin.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-03-filters.png" alt="2x3 grid of Original, Grayscale, Sepia, Brightness + Contrast, Invert, and Gaussian Blur" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Color Adjustments</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let gray  = src.grayscale()
+let sepia = src.sepia(1.0)
+let punch = src.brightness(26).contrast(1.45)
+let inv   = src.invert()</code></pre>
+          </div>
+        </section>
+
+        <!-- 5. TONE / HUE -->
+        <section id="color-tone" class="doc-section widget-item" data-cat="color">
+          <div class="section-heading">
+            <h2>Hue Rotate, Saturate, Gamma &amp; Threshold</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/filters.valk" target="_blank" rel="noopener">src/filters.valk ↗</a>
+          </div>
+          <p>W3C luminance-preserving <code>hue_rotate(degrees)</code>, <code>saturate(factor)</code>, midtone <code>gamma(value)</code> curves, and Rec. 601 binarization via <code>threshold(cutoff)</code>.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/gallery-color-tone.png" alt="Comparison of hue_rotate(140), saturate(2.0), gamma(1.9), and threshold(118)" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Tone &amp; Color Matrix Filters</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let shifted = src.hue_rotate(140.0)
+let vivid   = src.saturate(2.0)
+let lifted  = src.gamma(1.9)
+let binary  = src.threshold(118)</code></pre>
+          </div>
+        </section>
+
+        <!-- 6. BLUR & CONVOLUTION -->
+        <section id="convolution" class="doc-section widget-item" data-cat="filters">
+          <div class="section-heading">
+            <h2>Box Blur, Gaussian Blur, Sharpen &amp; 2D Convolution</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/filters.valk" target="_blank" rel="noopener">src/filters.valk ↗</a>
+          </div>
+          <p>Separable O(W&times;H) <code>blur_box()</code>, premultiplied Gaussian <code>blur()</code>, unsharp-mask <code>sharpen(amount, sigma, threshold)</code>, and custom row-major <code>convolve()</code> kernels for edge detection or embossing.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/gallery-convolution.png" alt="Comparison of blur_box(4), Gaussian blur(3.5), sharpen(2.6), and 3x3 Laplacian edge convolution" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Blur, Sharpen &amp; Convolve</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let fast_blur  = src.blur_box(4)
+let gauss_blur = src.blur(3.5)
+let crisp      = src.sharpen(2.6, 1.2)
+
+let edge_kernel: [float x 9] = {
+    -1.0, -1.0, -1.0,
+    -1.0,  8.0, -1.0,
+    -1.0, -1.0, -1.0
+}
+let edges = src.convolve(edge_kernel, 3, 3) !></code></pre>
+          </div>
+        </section>
+
+        <!-- 7. COMPOSITING -->
+        <section id="compositing" class="doc-section widget-item" data-cat="composite">
+          <div class="section-heading">
+            <h2>Alpha Compositing &amp; Blend Modes</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/draw.valk" target="_blank" rel="noopener">src/draw.valk ↗</a>
+          </div>
+          <p>Layer overlays and watermarks at arbitrary coordinates with clipping, per-layer opacity, and 9 <code>BlendMode</code>s: <code>src_over</code>, <code>copy</code>, <code>multiply</code>, <code>screen</code>, <code>overlay</code>, <code>darken</code>, <code>lighten</code>, <code>add</code>, and <code>difference</code>.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-04-composite.png" alt="Comparison of src_over watermark, Multiply, Screen, and Difference blend modes" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>BlendMode Compositing</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">canvas.composite(badge, 104, 116, image.BlendMode.src_over, 0.94)
+canvas.composite(overlay, 0, 0, image.BlendMode.multiply, 0.85)
+canvas.composite(overlay, 0, 0, image.BlendMode.screen, 0.72)
+canvas.composite(overlay, 0, 0, image.BlendMode.difference, 0.85)</code></pre>
+          </div>
+        </section>
+
+        <!-- 8. ANALYSIS -->
+        <section id="analysis" class="doc-section widget-item" data-cat="composite">
+          <div class="section-heading">
+            <h2>Histograms, Color Stats &amp; Perceptual Diff</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/analyze.valk" target="_blank" rel="noopener">src/analyze.valk ↗</a>
+          </div>
+          <p>Compute 256-bin R/G/B/A/luma <code>histogram()</code>s, extract <code>average_color()</code> and 15-bit <code>dominant_color()</code>, and compare outputs quantitatively with <code>equals(other, tolerance)</code>, <code>mse()</code>, <code>psnr()</code>, and pixelwise <code>diff()</code>.</p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/gallery-analysis.png" alt="Average and dominant color swatches, 256-bin RGB + Luma histogram, and amplified diff() map against blur(2.5)" loading="lazy" />
+            </div>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Analysis &amp; Diff</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let avg  = src.average_color()
+let dom  = src.dominant_color()
+let hist = src.histogram() // 256-bin r, g, b, a, luma arrays
+
+let blurred = src.blur(2.5)
+let psnr_db = src.psnr(blurred) !>
+let diff_im = src.diff(blurred) !></code></pre>
+          </div>
+
+          <div class="page-pager">
+            <a href="tutorial.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Step-by-Step Guide</span>
+            </a>
+            <a href="https://github.com/0xlorenz/valk-image/blob/main/docs/api.md" class="pager-link next" target="_blank" rel="noopener">
+              <span class="pager-dir">Reference ↗</span>
+              <span class="pager-title">Full API Docs</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

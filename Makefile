@@ -1,4 +1,4 @@
-vc=valk
+vc ?= valk
 
 test:
 	$(vc) build ./tests --test --run
@@ -10,4 +10,10 @@ docs:
 	$(vc) doc . -o docs/api.md --markdown --no-private
 	$(vc) doc . -o docs/api-full.md --markdown --no-private --full
 
-.PHONY: test lint docs
+site-images:
+	$(vc) build ./tools/site_gen --run
+
+site-serve:
+	python3 -m http.server 8000 --directory site
+
+.PHONY: test lint docs site-images site-serve

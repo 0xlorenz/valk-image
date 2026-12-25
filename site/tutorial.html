@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Step-by-Step Guide — valk-image</title>
+  <meta name="description" content="Learn image creation, resizing, filtering, alpha compositing, and production thumbnail pipelines in pure Valk." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">Px</span>
+          <span>valk-image</span>
+          <span class="brand-ver">v0.4</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="tutorial.html" class="active">Tutorial</a>
+        <a href="gallery.html">Gallery</a>
+        <a href="https://github.com/0xlorenz/valk-image" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="#setup" class="active"><span class="step-n">0</span> Project Setup</a>
+        <a href="#step-1"><span class="step-n">1</span> Create, Draw &amp; Save</a>
+        <a href="#step-2"><span class="step-n">2</span> Resize, Cover &amp; Crop</a>
+        <a href="#step-3"><span class="step-n">3</span> Color &amp; Blur Filters</a>
+        <a href="#step-4"><span class="step-n">4</span> Compositing &amp; Watermarks</a>
+        <a href="#step-5"><span class="step-n">5</span> Thumbnail Pipeline</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Operations Gallery</div>
+        <a href="gallery.html#drawing">2D Drawing &amp; Canvas</a>
+        <a href="gallery.html#resize">Resize, Crop &amp; Filters</a>
+        <a href="gallery.html#transforms">Rotation &amp; Flip</a>
+        <a href="gallery.html#color-basic">Color Adjustments</a>
+        <a href="gallery.html#color-tone">Hue, Saturation &amp; Gamma</a>
+        <a href="gallery.html#convolution">Blur, Sharpen &amp; Convolve</a>
+        <a href="gallery.html#compositing">Compositing &amp; Blend Modes</a>
+        <a href="gallery.html#analysis">Analysis &amp; Histograms</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-image/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-image" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">STEP-BY-STEP GUIDE</div>
+          <h1>Image Processing in Pure Valk</h1>
+          <p>
+            Follow Steps 0 through 5 in order to create canvases, resize and crop photos, apply color and blur filters,
+            composite alpha watermarks, and ship a DoS-safe streaming thumbnail pipeline.
+            Every preview image below was generated directly by <code>valk-image</code>.
+          </p>
+        </div>
+
+        <!-- STEP 0 -->
+        <section id="setup" class="doc-section">
+          <span class="step-label">STEP 0</span>
+          <div class="section-heading">
+            <h2>Project Setup</h2>
+          </div>
+          <p>Create a new project directory, install <code>valk-image</code>, and run your program whenever you update <code>main.valk</code>:</p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>mkdir imgdemo &amp;&amp; cd imgdemo &amp;&amp; vman install github.com/0xlorenz/valk-image</span>
+            <button type="button" class="copy-btn" data-copy="mkdir imgdemo && cd imgdemo && vman install github.com/0xlorenz/valk-image">Copy</button>
+          </div>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>valk build . --run</span>
+            <button type="button" class="copy-btn" data-copy="valk build . --run">Copy</button>
+          </div>
+        </section>
+
+        <!-- STEP 1 -->
+        <section id="step-1" class="doc-section">
+          <span class="step-label">STEP 1</span>
+          <div class="section-heading">
+            <h2>Create, Draw &amp; Save an Image</h2>
+          </div>
+          <p>
+            An <code>Image</code> stores flat row-major bytes: <code>1</code> (gray), <code>3</code> (RGB), or <code>4</code> (RGBA) channels per pixel.
+            Use <code>Image.new()</code> to allocate a canvas, draw alpha-aware primitives with <code>fill_circle</code>, <code>draw_rect</code>, and <code>draw_line</code>, or read an existing file with <code>image.read()</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-01-create.png" alt="Step 1 output: 2D alpha-blended primitives on a grid beside a procedurally generated sunset scene" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 1 — 2D drawing primitives and procedural pixel synthesis</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use image
+
+fn main() {
+    let canvas = image.Image.new(360, 220, 4) ! panic(E.message)
+    canvas.fill(.{ 16, 20, 30, 255 })
+
+    // Alpha-blended overlapping circles
+    canvas.fill_circle(120, 102, 54, .{ 244, 72, 132, 175 })
+    canvas.fill_circle(166, 102, 54, .{ 56, 212, 248, 175 })
+    canvas.fill_circle(143, 144, 54, .{ 250, 208, 68, 175 })
+
+    // Outlines and diagonal lines
+    canvas.draw_rect(236, 36, 92, 62, .{ 122, 162, 247, 255 }, 2)
+    canvas.draw_line(236, 124, 328, 184, .{ 249, 226, 175, 255 })
+    canvas.draw_circle(282, 154, 24, .{ 148, 226, 213, 255 })
+
+    // Format follows the extension (.png, .jpg, .webp, .gif, .bmp, .qoi, .pnm, .tga, .ico)
+    canvas.write("canvas.png") ! panic("Cannot write: " + E.message)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 2 -->
+        <section id="step-2" class="doc-section">
+          <span class="step-label">STEP 2</span>
+          <div class="section-heading">
+            <h2>Resize, Cover, Contain &amp; Crop</h2>
+          </div>
+          <p>
+            Choose the sizing helper that matches your layout: <code>cover()</code> fills the target box and trims overflow evenly,
+            <code>contain()</code> fits inside with padding, <code>fit()</code> preserves proportions without upscaling, and <code>crop()</code> extracts a sub-rectangle.
+            All resizers premultiply alpha automatically for RGBA images and support 5 filters: <code>nearest</code>, <code>box</code>, <code>bilinear</code>, <code>bicubic</code>, and <code>lanczos</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-02-resize-crop.png" alt="Step 2 output: cover(156,156), contain(214,156), crop + resize, and Nearest vs Lanczos comparison" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 2 — aspect-preserving framing and filter kernel comparison</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>resize_crop.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use image
+
+fn process(src: image.Image) !image.ImageError {
+    // Square thumbnail (scales and center-crops overflow)
+    let square = src.cover(156, 156, image.Filter.lanczos) !>
+
+    // Letterboxed preview on a dark slate background
+    let boxed = src.contain(214, 156, .{ 24, 30, 46, 255 }) !>
+
+    // Extract a detail region and upscale smoothly vs pixel-art nearest
+    let detail = src.crop(116, 22, 112, 88) !>
+    let smooth = detail.resize(214, 156, image.Filter.lanczos) !>
+    let blocky = detail.resize(214, 156, image.Filter.nearest) !>
+
+    square.write("square.png") !>
+    boxed.write("boxed.png") !>
+    smooth.write("smooth.png") !>
+    blocky.write("blocky.png") !>
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 3 -->
+        <section id="step-3" class="doc-section">
+          <span class="step-label">STEP 3</span>
+          <div class="section-heading">
+            <h2>Color &amp; Blur Filters</h2>
+          </div>
+          <p>
+            Every color adjustment preserves alpha and ships with both a copying method (e.g. <code>grayscale()</code>, <code>sepia()</code>, <code>brightness()</code>, <code>contrast()</code>, <code>invert()</code>)
+            and a zero-allocation <code>*_in_place()</code> twin. Spatial filters include separable Gaussian <code>blur(sigma)</code>, O(W&times;H) <code>blur_box(radius)</code>, unsharp-mask <code>sharpen()</code>, and arbitrary 2D <code>convolve()</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-03-filters.png" alt="Step 3 output: 2x3 grid showing Original, Grayscale, Sepia, Brightness + Contrast, Invert, and Gaussian Blur" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 3 — color adjustments and premultiplied Gaussian blur</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>filters.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use image
+
+fn apply_filters(src: image.Image) !image.ImageError {
+    let gray = src.grayscale()
+    let warm = src.sepia(1.0)
+    let punchy = src.brightness(26).contrast(1.45)
+    let inverted = src.invert()
+    let soft = src.blur(3.5)
+
+    // In-place chaining allocates zero extra buffers
+    let edited = src.clone()
+    edited.brightness_in_place(12)
+    edited.contrast_in_place(1.2)
+    edited.saturate_in_place(1.3)
+
+    gray.write("gray.png") !>
+    warm.write("sepia.png") !>
+    punchy.write("punchy.png") !>
+    inverted.write("invert.png") !>
+    soft.write("blur.png") !>
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 4 -->
+        <section id="step-4" class="doc-section">
+          <span class="step-label">STEP 4</span>
+          <div class="section-heading">
+            <h2>Alpha Compositing &amp; Watermarks</h2>
+          </div>
+          <p>
+            Use <code>blit()</code> for fast source-over stamping, or <code>composite(src, x, y, mode, opacity)</code> for Porter-Duff and Photoshop-style blend modes:
+            <code>src_over</code>, <code>copy</code>, <code>multiply</code>, <code>screen</code>, <code>overlay</code>, <code>darken</code>, <code>lighten</code>, <code>add</code>, and <code>difference</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/step-04-composite.png" alt="Step 4 output: Watermark src_over, Multiply, Screen, and Difference blend modes" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>Output of Step 4 — translucent RGBA watermark and blend modes</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>composite.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use image
+
+fn add_watermark(photo: image.Image, badge: image.Image, glow: image.Image) !image.ImageError {
+    // 1. Stamp a semi-transparent RGBA watermark in the bottom-right corner
+    let watermarked = photo.clone()
+    let x = photo.width.to(int) - badge.width.to(int) - 12
+    let y = photo.height.to(int) - badge.height.to(int) - 12
+    watermarked.composite(badge, x, y, image.BlendMode.src_over, 0.94)
+
+    // 2. Stylize with Multiply, Screen, or Difference blend modes
+    let moody = photo.clone()
+    moody.composite(glow, 0, 0, image.BlendMode.multiply, 0.85)
+
+    let dreamy = photo.clone()
+    dreamy.composite(glow, 0, 0, image.BlendMode.screen, 0.72)
+
+    watermarked.write("watermarked.png") !>
+    moody.write("multiply.png") !>
+    dreamy.write("screen.png") !>
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- STEP 5 -->
+        <section id="step-5" class="doc-section">
+          <span class="step-label">STEP 5</span>
+          <div class="section-heading">
+            <h2>Production Thumbnail Pipeline</h2>
+          </div>
+          <p>
+            For HTTP servers and batch workers, inspect headers before decoding with <code>image.probe()</code>, enforce strict pixel budgets with <code>DecodeOptions</code>,
+            reuse filter weights across requests via <code>image.Resizer</code>, and stream encoded bytes directly to any <code>io.Writer</code> via <code>write_to()</code> or <code>encode_*_into()</code>.
+          </p>
+
+          <figure class="term-figure">
+            <div class="term-frame">
+              <img src="images/hero-pipeline.png" alt="Multi-stage image pipeline comparing original, blur, sharpen + contrast, and grayscale outputs" loading="lazy" />
+            </div>
+            <figcaption class="term-caption">
+              <span>End-to-end processing pipeline with cached resampling and streaming output</span>
+              <span>Click to zoom</span>
+            </figcaption>
+          </figure>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>pipeline.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use image
+use valk.io
+
+fn make_avatar(data: local &[u8], resizer: image.Resizer, out: io.Writer) !image.ImageError {
+    // 1. Header-only probe without decoding pixels
+    let info = image.probe(data) !>
+    if info.width > 8192 || info.height > 8192 {
+        throw .too_large("Dimensions exceed 8192px limit")
+    }
+
+    // 2. Enforce decode limits and auto-orient JPEG EXIF
+    let opts = image.DecodeOptions {
+        max_pixels: 16 * 1024 * 1024
+        max_width: 8192
+        max_height: 8192
+        auto_orient: true
+    }
+    let img = image.decode_with(data, opts) !>
+
+    // 3. Resize using a reusable Resizer (cached weights &amp; scratch buffers)
+    let thumb = resizer.resize(img, 256, 256, image.Filter.lanczos) !>
+
+    // 4. Flatten transparency onto white and stream JPEG directly to out
+    thumb.flatten().write_to(out, image.Format.jpeg) !>
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Animated GIF &amp; WebP:</strong> Use <code>image.decode_gif_animation(data)</code> or <code>image.decode_webp_animation(data)</code> to iterate full composed <code>Animation.frames</code>, transform each frame, and re-encode with <code>anim.encode_gif()</code> or <code>anim.encode_webp()</code>.
+          </div>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Install</span>
+            </a>
+            <a href="gallery.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Operations Gallery</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

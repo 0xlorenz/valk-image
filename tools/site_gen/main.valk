@@ -1,0 +1,1162 @@
+use valk.fs
+use valk.math
+use image
+
+// ============================================================================
+// CRISP 5x7 BITMAP FONT RENDERER (rendered directly via valk-image)
+// ============================================================================
+
+fn glyph_row(ch: u8, row: uint) u8 {
+    // Uppercase A-Z
+    if ch == 'A' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b11111
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b10001
+    }
+    if ch == 'B' {
+        if row == 0 : return 0b11110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b11110
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b11110
+    }
+    if ch == 'C' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10000
+        if row == 3 : return 0b10000
+        if row == 4 : return 0b10000
+        if row == 5 : return 0b10001
+        return 0b01110
+    }
+    if ch == 'D' {
+        if row == 0 : return 0b11100
+        if row == 1 : return 0b10010
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b10001
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10010
+        return 0b11100
+    }
+    if ch == 'E' {
+        if row == 0 : return 0b11111
+        if row == 1 : return 0b10000
+        if row == 2 : return 0b10000
+        if row == 3 : return 0b11110
+        if row == 4 : return 0b10000
+        if row == 5 : return 0b10000
+        return 0b11111
+    }
+    if ch == 'F' {
+        if row == 0 : return 0b11111
+        if row == 1 : return 0b10000
+        if row == 2 : return 0b10000
+        if row == 3 : return 0b11110
+        if row == 4 : return 0b10000
+        if row == 5 : return 0b10000
+        return 0b10000
+    }
+    if ch == 'G' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10000
+        if row == 3 : return 0b10111
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b01111
+    }
+    if ch == 'H' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b11111
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b10001
+    }
+    if ch == 'I' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b00100
+        if row == 2 : return 0b00100
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b00100
+        if row == 5 : return 0b00100
+        return 0b01110
+    }
+    if ch == 'J' {
+        if row == 0 : return 0b00111
+        if row == 1 : return 0b00010
+        if row == 2 : return 0b00010
+        if row == 3 : return 0b00010
+        if row == 4 : return 0b10010
+        if row == 5 : return 0b10010
+        return 0b01100
+    }
+    if ch == 'K' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b10010
+        if row == 2 : return 0b10100
+        if row == 3 : return 0b11000
+        if row == 4 : return 0b10100
+        if row == 5 : return 0b10010
+        return 0b10001
+    }
+    if ch == 'L' {
+        if row == 0 : return 0b10000
+        if row == 1 : return 0b10000
+        if row == 2 : return 0b10000
+        if row == 3 : return 0b10000
+        if row == 4 : return 0b10000
+        if row == 5 : return 0b10000
+        return 0b11111
+    }
+    if ch == 'M' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b11011
+        if row == 2 : return 0b10101
+        if row == 3 : return 0b10101
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b10001
+    }
+    if ch == 'N' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b11001
+        if row == 2 : return 0b10101
+        if row == 3 : return 0b10011
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b10001
+    }
+    if ch == 'O' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b10001
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b01110
+    }
+    if ch == 'P' {
+        if row == 0 : return 0b11110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b11110
+        if row == 4 : return 0b10000
+        if row == 5 : return 0b10000
+        return 0b10000
+    }
+    if ch == 'Q' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b10001
+        if row == 4 : return 0b10101
+        if row == 5 : return 0b10010
+        return 0b01101
+    }
+    if ch == 'R' {
+        if row == 0 : return 0b11110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b11110
+        if row == 4 : return 0b10100
+        if row == 5 : return 0b10010
+        return 0b10001
+    }
+    if ch == 'S' {
+        if row == 0 : return 0b01111
+        if row == 1 : return 0b10000
+        if row == 2 : return 0b10000
+        if row == 3 : return 0b01110
+        if row == 4 : return 0b00001
+        if row == 5 : return 0b00001
+        return 0b11110
+    }
+    if ch == 'T' {
+        if row == 0 : return 0b11111
+        if row == 1 : return 0b00100
+        if row == 2 : return 0b00100
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b00100
+        if row == 5 : return 0b00100
+        return 0b00100
+    }
+    if ch == 'U' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b10001
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b01110
+    }
+    if ch == 'V' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b10001
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b01010
+        return 0b00100
+    }
+    if ch == 'W' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b10101
+        if row == 4 : return 0b10101
+        if row == 5 : return 0b11011
+        return 0b10001
+    }
+    if ch == 'X' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b01010
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b01010
+        if row == 5 : return 0b10001
+        return 0b10001
+    }
+    if ch == 'Y' {
+        if row == 0 : return 0b10001
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b01010
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b00100
+        if row == 5 : return 0b00100
+        return 0b00100
+    }
+    if ch == 'Z' {
+        if row == 0 : return 0b11111
+        if row == 1 : return 0b00001
+        if row == 2 : return 0b00010
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b01000
+        if row == 5 : return 0b10000
+        return 0b11111
+    }
+    // Digits 0-9
+    if ch == '0' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10011
+        if row == 2 : return 0b10101
+        if row == 3 : return 0b10101
+        if row == 4 : return 0b11001
+        if row == 5 : return 0b10001
+        return 0b01110
+    }
+    if ch == '1' {
+        if row == 0 : return 0b00100
+        if row == 1 : return 0b01100
+        if row == 2 : return 0b00100
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b00100
+        if row == 5 : return 0b00100
+        return 0b01110
+    }
+    if ch == '2' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b00001
+        if row == 3 : return 0b00110
+        if row == 4 : return 0b01000
+        if row == 5 : return 0b10000
+        return 0b11111
+    }
+    if ch == '3' {
+        if row == 0 : return 0b11110
+        if row == 1 : return 0b00001
+        if row == 2 : return 0b00001
+        if row == 3 : return 0b01110
+        if row == 4 : return 0b00001
+        if row == 5 : return 0b00001
+        return 0b11110
+    }
+    if ch == '4' {
+        if row == 0 : return 0b00010
+        if row == 1 : return 0b00110
+        if row == 2 : return 0b01010
+        if row == 3 : return 0b10010
+        if row == 4 : return 0b11111
+        if row == 5 : return 0b00010
+        return 0b00010
+    }
+    if ch == '5' {
+        if row == 0 : return 0b11111
+        if row == 1 : return 0b10000
+        if row == 2 : return 0b11110
+        if row == 3 : return 0b00001
+        if row == 4 : return 0b00001
+        if row == 5 : return 0b10001
+        return 0b01110
+    }
+    if ch == '6' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10000
+        if row == 2 : return 0b11110
+        if row == 3 : return 0b10001
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b01110
+    }
+    if ch == '7' {
+        if row == 0 : return 0b11111
+        if row == 1 : return 0b00001
+        if row == 2 : return 0b00010
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b01000
+        if row == 5 : return 0b01000
+        return 0b01000
+    }
+    if ch == '8' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b01110
+        if row == 4 : return 0b10001
+        if row == 5 : return 0b10001
+        return 0b01110
+    }
+    if ch == '9' {
+        if row == 0 : return 0b01110
+        if row == 1 : return 0b10001
+        if row == 2 : return 0b10001
+        if row == 3 : return 0b01111
+        if row == 4 : return 0b00001
+        if row == 5 : return 0b00001
+        return 0b01110
+    }
+    // Punctuation
+    if ch == '.' : return row == 6 ? 0b00100 : 0
+    if ch == ',' {
+        if row == 5 : return 0b00100
+        if row == 6 : return 0b01000
+        return 0
+    }
+    if ch == ':' : return (row == 2 || row == 5) ? 0b00100 : 0
+    if ch == '-' : return row == 3 ? 0b01110 : 0
+    if ch == '_' : return row == 6 ? 0b11111 : 0
+    if ch == '+' {
+        if row == 2 || row == 4 : return 0b00100
+        if row == 3 : return 0b01110
+        return 0
+    }
+    if ch == '/' {
+        if row == 1 : return 0b00001
+        if row == 2 : return 0b00010
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b01000
+        if row == 5 : return 0b10000
+        return 0
+    }
+    if ch == '(' {
+        if row == 0 || row == 6 : return 0b00010
+        if row == 1 || row == 5 : return 0b00100
+        return 0b01000
+    }
+    if ch == ')' {
+        if row == 0 || row == 6 : return 0b01000
+        if row == 1 || row == 5 : return 0b00100
+        return 0b00010
+    }
+    if ch == '&' {
+        if row == 0 : return 0b01100
+        if row == 1 : return 0b10010
+        if row == 2 : return 0b01100
+        if row == 3 : return 0b10101
+        if row == 4 : return 0b10010
+        if row == 5 : return 0b10010
+        return 0b01101
+    }
+    if ch == '%' {
+        if row == 0 : return 0b11001
+        if row == 1 : return 0b11010
+        if row == 2 : return 0b00100
+        if row == 3 : return 0b00100
+        if row == 4 : return 0b01011
+        if row == 5 : return 0b10011
+        return 0
+    }
+    if ch == '>' {
+        if row == 1 || row == 5 : return 0b01000
+        if row == 2 || row == 4 : return 0b00100
+        if row == 3 : return 0b00010
+        return 0
+    }
+    return 0
+}
+
+fn to_upper(c: u8) u8 {
+    if c >= 'a' && c <= 'z' : return c - 32
+    return c
+}
+
+fn text_width(text: String, scale: uint) uint {
+    if text.bytes == 0 : return 0
+    return text.bytes * 6 * scale - scale
+}
+
+fn draw_text(img: image.Image, x: int, y: int, text: String, scale: uint, color: local &[u8]) {
+    let bytes = text.bytes
+    let cx = x
+    let i: uint = 0
+    while i < bytes {
+        let ch = to_upper(text.get(i))
+        let r: uint = 0
+        while r < 7 {
+            let bits = glyph_row(ch, r)
+            if bits != 0 {
+                let c: uint = 0
+                while c < 5 {
+                    let mask: u8 = (1 << (4 - c)).to(u8)
+                    if (bits & mask) != 0 {
+                        let px = cx + (c * scale).to(int)
+                        let py = y + (r * scale).to(int)
+                        let sy: uint = 0
+                        while sy < scale {
+                            let sx: uint = 0
+                            while sx < scale {
+                                img.draw_pixel(px + sx.to(int), py + sy.to(int), color, true)
+                                sx++
+                            }
+                            sy++
+                        }
+                    }
+                    c++
+                }
+            }
+            r++
+        }
+        cx += (6 * scale).to(int)
+        i++
+    }
+}
+
+fn draw_text_centered(img: image.Image, cx: int, y: int, text: String, scale: uint, color: local &[u8]) {
+    let w = text_width(text, scale)
+    draw_text(img, cx - (w / 2).to(int), y, text, scale, color)
+}
+
+// ============================================================================
+// COLOR & GEOMETRY HELPERS
+// ============================================================================
+
+fn lerp_u8(a: uint, b: uint, t: float) u8 {
+    let v = a.to(float) + (b.to(float) - a.to(float)) * t
+    if v <= 0.0 : return 0
+    if v >= 255.0 : return 255
+    return math.round(v).to(u8)
+}
+
+fn sky_color(t_raw: float, out: local mut &[u8]) {
+    let t = t_raw < 0.0 ? 0.0 : (t_raw > 1.0 ? 1.0 : t_raw)
+    if t < 0.35 {
+        let u = t / 0.35
+        out[0] = lerp_u8(16, 86, u)
+        out[1] = lerp_u8(18, 32, u)
+        out[2] = lerp_u8(58, 154, u)
+    } else if t < 0.68 {
+        let u = (t - 0.35) / 0.33
+        out[0] = lerp_u8(86, 214, u)
+        out[1] = lerp_u8(32, 54, u)
+        out[2] = lerp_u8(154, 126, u)
+    } else if t < 0.88 {
+        let u = (t - 0.68) / 0.20
+        out[0] = lerp_u8(214, 248, u)
+        out[1] = lerp_u8(54, 134, u)
+        out[2] = lerp_u8(126, 54, u)
+    } else {
+        let u = (t - 0.88) / 0.12
+        out[0] = lerp_u8(248, 254, u)
+        out[1] = lerp_u8(134, 218, u)
+        out[2] = lerp_u8(54, 102, u)
+    }
+    out[3] = 255
+}
+
+fn ridge_far(xf: float) float {
+    let p1 = math.exp(0.0 - (xf - 0.22) * (xf - 0.22) * 24.0) * 0.24
+    let p2 = math.exp(0.0 - (xf - 0.48) * (xf - 0.48) * 32.0) * 0.16
+    let p3 = math.exp(0.0 - (xf - 0.82) * (xf - 0.82) * 20.0) * 0.20
+    let wave = math.sin(xf * 18.0) * 0.015 + math.cos(xf * 7.0) * 0.02
+    return 0.05 + p1 + p2 + p3 + wave
+}
+
+fn ridge_near(xf: float) float {
+    let p1 = math.exp(0.0 - (xf - 0.14) * (xf - 0.14) * 30.0) * 0.20
+    let p2 = math.exp(0.0 - (xf - 0.37) * (xf - 0.37) * 44.0) * 0.13
+    let p3 = math.exp(0.0 - (xf - 0.90) * (xf - 0.90) * 26.0) * 0.17
+    let crag = math.sin(xf * 34.0) * 0.008
+    return 0.02 + p1 + p2 + p3 + crag
+}
+
+// ============================================================================
+// SYNTHESIZED STUDIO SCENE (pure valk-image!)
+// Vibrant twilight sunset + off-center sun + asymmetric peaks + lighthouse
+// + reflective water + crisp stars & geometric accents.
+// ============================================================================
+
+fn make_scene(w: uint, h: uint) image.Image {
+    let img = image.Image.new(w, h, 4) !!
+    let horizon = (h * 64) / 100
+    let sun_cx = (w * 67) / 100
+    let sun_cy = (h * 38) / 100
+    let sun_r = (w < h ? w : h) / 6
+
+    // 1. Vibrant twilight sky gradient + reflective water gradient
+    let col: [u8 x 4] = { 0... }
+    let y: uint = 0
+    while y < h {
+        if y < horizon {
+            let t = y.to(float) / horizon.to(float)
+            sky_color(t, col)
+            let x: uint = 0
+            while x < w {
+                img.set_pixel(x, y, col)
+                x++
+            }
+        } else {
+            let wt = (y - horizon).to(float) / (h - horizon).to(float)
+            sky_color(1.0 - wt * 0.85, col)
+            // Deepen water slightly with subtle twilight blue tint
+            col[0] = ((col[0].to(uint) * 60) / 100).to(u8)
+            col[1] = ((col[1].to(uint) * 56) / 100).to(u8)
+            let bw = (col[2].to(uint) * 82) / 100 + 22
+            col[2] = (bw > 255 ? 255 : bw).to(u8)
+            let x: uint = 0
+            while x < w {
+                img.set_pixel(x, y, col)
+                x++
+            }
+        }
+        y++
+    }
+
+    // 2. Crisp stars in upper twilight sky
+    let star_xs = Array[uint]{ 12, 24, 38, 49, 61, 78, 86, 93, 18, 31, 56, 72 }
+    let star_ys = Array[uint]{ 10, 22, 8, 17, 11, 14, 24, 9, 32, 26, 21, 19 }
+    let si: uint = 0
+    while si < star_xs.length {
+        let sx = ((w * star_xs[si]) / 100).to(int)
+        let sy = ((h * star_ys[si]) / 100).to(int)
+        let bright: u8 = (si % 3 == 0) ? 255 : 190
+        img.draw_pixel(sx, sy, .{ 235, 244, 255, bright })
+        if si % 3 == 0 {
+            img.draw_pixel(sx - 1, sy, .{ 190, 215, 255, 130 })
+            img.draw_pixel(sx + 1, sy, .{ 190, 215, 255, 130 })
+            img.draw_pixel(sx, sy - 1, .{ 190, 215, 255, 130 })
+            img.draw_pixel(sx, sy + 1, .{ 190, 215, 255, 130 })
+        }
+        si++
+    }
+
+    // 3. Layered sun glow halos + bright golden sun disc
+    img.fill_circle(sun_cx.to(int), sun_cy.to(int), sun_r * 2 + sun_r / 2, .{ 255, 190, 90, 22 })
+    img.fill_circle(sun_cx.to(int), sun_cy.to(int), sun_r * 2 - sun_r / 3, .{ 255, 205, 105, 36 })
+    img.fill_circle(sun_cx.to(int), sun_cy.to(int), sun_r + sun_r / 3, .{ 255, 225, 130, 62 })
+    img.fill_circle(sun_cx.to(int), sun_cy.to(int), sun_r, .{ 255, 246, 185, 255 })
+    img.draw_circle(sun_cx.to(int), sun_cy.to(int), sun_r + 1, .{ 255, 232, 150, 120 })
+
+    // Stylized warm horizontal bands across lower third of the sun
+    let band_y0 = sun_cy + (sun_r * 35) / 100
+    let band_y1 = sun_cy + sun_r
+    let by = band_y0
+    while by < band_y1 {
+        let rel = by - band_y0
+        if (rel % 5) < 2 {
+            let dy = by.to(int) - sun_cy.to(int)
+            let r2 = (sun_r * sun_r).to(int)
+            if dy * dy < r2 {
+                let dx = math.floor(math.sqrt((r2 - dy * dy).to(float))).to(int)
+                let t = by.to(float) / horizon.to(float)
+                sky_color(t, col)
+                let bx = sun_cx.to(int) - dx
+                let bx1 = sun_cx.to(int) + dx
+                while bx <= bx1 {
+                    img.draw_pixel(bx, by.to(int), col, false)
+                    bx++
+                }
+            }
+        }
+        by++
+    }
+
+    // 4. Distant mountain ridge (violet silhouette with warm rim light)
+    let x: uint = 0
+    while x < w {
+        let xf = x.to(float) / w.to(float)
+        let peak_h = (ridge_far(xf) * h.to(float)).to(uint)
+        let top_y = peak_h < horizon ? horizon - peak_h : 0
+        let py = top_y
+        while py < horizon {
+            let depth = (py - top_y).to(float) / (peak_h > 0 ? peak_h.to(float) : 1.0)
+            let r = lerp_u8(74, 42, depth)
+            let g = lerp_u8(36, 22, depth)
+            let b = lerp_u8(116, 78, depth)
+            img.set_pixel(x, py, .{ r, g, b, 255 })
+            py++
+        }
+        // Subtle warm rim highlight on top 1-2px
+        img.draw_pixel(x.to(int), top_y.to(int), .{ 248, 150, 130, 140 })
+        x++
+    }
+
+    // 5. Foreground mountain ridge (deep indigo with crisp rim)
+    x = 0
+    while x < w {
+        let xf = x.to(float) / w.to(float)
+        let peak_h = (ridge_near(xf) * h.to(float)).to(uint)
+        let top_y = peak_h < horizon ? horizon - peak_h : 0
+        let py = top_y
+        while py < horizon {
+            let depth = (py - top_y).to(float) / (peak_h > 0 ? peak_h.to(float) : 1.0)
+            let r = lerp_u8(30, 16, depth)
+            let g = lerp_u8(22, 15, depth)
+            let b = lerp_u8(62, 38, depth)
+            img.set_pixel(x, py, .{ r, g, b, 255 })
+            py++
+        }
+        img.draw_pixel(x.to(int), top_y.to(int), .{ 120, 96, 175, 130 })
+        x++
+    }
+
+    // 6. Minimalist lighthouse / beacon tower on the left promontory (crisp edges + cyan accent)
+    let tower_x = (w * 20) / 100
+    let tower_w = w / 28
+    if tower_w < 5 : tower_w = 5
+    let tower_h = h / 4
+    let tower_base = horizon - (h * 4) / 100
+    let tower_top = tower_base - tower_h
+    img.fill_rect(tower_x, tower_top, tower_w, tower_h + 6, .{ 20, 22, 42, 255 })
+    // Crisp white/coral horizontal stripes on tower
+    img.fill_rect(tower_x + 1, tower_top + tower_h / 4, tower_w - 2, tower_h / 6, .{ 235, 238, 250, 230 })
+    img.fill_rect(tower_x + 1, tower_top + (tower_h * 6) / 10, tower_w - 2, tower_h / 6, .{ 235, 238, 250, 210 })
+    // Tower outline highlight on sun-facing right edge
+    img.draw_line((tower_x + tower_w).to(int), tower_top.to(int), (tower_x + tower_w).to(int), tower_base.to(int), .{ 255, 190, 110, 180 })
+    // Glowing cyan lantern dome + crisp light beam
+    let lamp_cx = (tower_x + tower_w / 2).to(int)
+    let lamp_cy = tower_top.to(int) - 1
+    img.fill_circle(lamp_cx, lamp_cy, tower_w + 5, .{ 56, 236, 224, 34 })
+    img.fill_circle(lamp_cx, lamp_cy, tower_w, .{ 72, 244, 232, 85 })
+    img.fill_circle(lamp_cx, lamp_cy, tower_w / 2 + 1, .{ 210, 255, 252, 255 })
+    // Diagonal light beam rays from beacon
+    img.draw_line(lamp_cx + 2, lamp_cy, lamp_cx + (w / 4).to(int), lamp_cy - (h / 10).to(int), .{ 120, 248, 240, 115 })
+    img.draw_line(lamp_cx + 2, lamp_cy, lamp_cx + (w / 3).to(int), lamp_cy - (h / 20).to(int), .{ 120, 248, 240, 85 })
+
+    // 7. Horizon glint & golden sun reflection ripples on the water
+    img.draw_line(0, horizon.to(int), w.to(int) - 1, horizon.to(int), .{ 255, 224, 150, 155 })
+    let wy = horizon + 2
+    while wy < h - 2 {
+        let wt = (wy - horizon).to(float) / (h - horizon).to(float)
+        let wave = math.sin(wy.to(float) * 0.85) * 0.35 + 0.65
+        let half_w = ((sun_r.to(float) * (1.25 - wt * 0.72) * wave)).to(int)
+        if half_w > 2 && ((wy - horizon) % 3 != 0) {
+            let alpha: u8 = lerp_u8(215, 70, wt)
+            let rx0 = sun_cx.to(int) - half_w
+            let rx1 = sun_cx.to(int) + half_w
+            img.draw_line(rx0, wy.to(int), rx1, wy.to(int), .{ 255, 225, 130, alpha })
+        }
+        // Subtle cyan beacon reflection on left water
+        if (wy - horizon) % 4 == 1 {
+            let cw = ((tower_w.to(float) * 1.4 * (1.0 - wt * 0.5))).to(int)
+            let ca: u8 = lerp_u8(150, 35, wt)
+            img.draw_line(lamp_cx - cw, wy.to(int), lamp_cx + cw, wy.to(int), .{ 86, 238, 230, ca })
+        }
+        wy++
+    }
+
+    return img
+}
+
+// ============================================================================
+// PANEL / STRIP / GRID COMPOSING HELPERS
+// ============================================================================
+
+fn blit_rect_alpha(dst: image.Image, x: int, y: int, w: uint, h: uint, color: local &[u8]) {
+    let rect = image.Image.new(w, h, 4) !!
+    rect.fill(color)
+    dst.blit(rect, x, y, true)
+}
+
+fn draw_checkerboard(dst: image.Image, x0: uint, y0: uint, w: uint, h: uint, cell: uint) {
+    let y: uint = 0
+    while y < h {
+        let x: uint = 0
+        while x < w {
+            let dark = ((x / cell) + (y / cell)) % 2 == 0
+            if dark {
+                dst.set_pixel(x0 + x, y0 + y, .{ 22, 26, 36, 255 })
+            } else {
+                dst.set_pixel(x0 + x, y0 + y, .{ 30, 35, 48, 255 })
+            }
+            x++
+        }
+        y++
+    }
+}
+
+class Panel {
+    img: image.Image
+    label: String
+    accent: bool (false)
+}
+
+fn compose_grid(panels: Array[Panel], cols: uint, slot_w: uint, slot_h: uint) image.Image {
+    let count = panels.length
+    let rows = (count + cols - 1) / cols
+    let pad: uint = 14
+    let gap: uint = 14
+    let label_h: uint = 30
+    let card_w = slot_w + 2
+    let card_h = slot_h + label_h + 2
+
+    let total_w = pad * 2 + cols * card_w + (cols - 1) * gap
+    let total_h = pad * 2 + rows * card_h + (rows - 1) * gap
+
+    let out = image.Image.new(total_w, total_h, 4) !!
+    out.fill(.{ 15, 17, 23, 255 })
+
+    let idx: uint = 0
+    while idx < count {
+        let r = idx / cols
+        let c = idx % cols
+        let cx = pad + c * (card_w + gap)
+        let cy = pad + r * (card_h + gap)
+        let p = panels[idx]
+
+        // Card background + checkerboard inside image viewport
+        out.fill_rect(cx, cy, card_w, card_h, .{ 22, 26, 36, 255 })
+        draw_checkerboard(out, cx + 1, cy + 1, slot_w, slot_h, 8)
+
+        // Fit/center panel image inside the viewport slot
+        let tile = p.img
+        if tile.width > slot_w || tile.height > slot_h {
+            tile = tile.fit(slot_w, slot_h, image.Filter.lanczos) !!
+        }
+        let ox = cx + 1 + (slot_w - tile.width) / 2
+        let oy = cy + 1 + (slot_h - tile.height) / 2
+        out.blit(tile, ox.to(int), oy.to(int), true)
+
+        // Divider between image and caption bar
+        out.fill_rect(cx + 1, cy + 1 + slot_h, slot_w, 1, .{ 35, 40, 56, 255 })
+
+        // Card border
+        let border_col: [u8 x 4] = p.accent ? { 122, 162, 247, 255 } : { 42, 49, 68, 255 }
+        out.draw_rect(cx.to(int), cy.to(int), card_w, card_h, border_col, 1, false)
+
+        // Label text (scale 1 = 5x7 crisp pixel font or scale 2 if it fits)
+        let scale: uint = text_width(p.label, 2) + 12 <= slot_w ? 2 : 1
+        let text_h = 7 * scale
+        let ty = (cy + 1 + slot_h + (label_h - text_h) / 2).to(int)
+        let label_col: [u8 x 4] = p.accent ? { 154, 188, 255, 255 } : { 214, 222, 244, 255 }
+        draw_text_centered(out, (cx + card_w / 2).to(int), ty, p.label, scale, label_col)
+
+        idx++
+    }
+    return out
+}
+
+fn save_png(dir: String, name: String, img: image.Image) {
+    let path = fs.add(dir, name)
+    img.write(path) ! panic("Failed to write " + path + ": " + E.message)
+    println("  wrote " + path + " (" + img.width.to(String) + "x" + img.height.to(String) + ")")
+}
+
+// ============================================================================
+// 1. HERO PIPELINE STRIP
+// ============================================================================
+
+fn gen_hero_pipeline(dir: String, scene: image.Image) {
+    let base = scene.cover(220, 165) !!
+    let blurred = base.blur(3.0)
+    let crisp = base.sharpen(2.2, 1.2).contrast(1.32)
+    let gray = base.grayscale()
+
+    let panels = Array[Panel]{
+        Panel { img: base, label: "ORIGINAL", accent: true },
+        Panel { img: blurred, label: "BLUR(3.0)" },
+        Panel { img: crisp, label: "SHARP + CONTRAST" },
+        Panel { img: gray, label: "GRAYSCALE()" }
+    }
+    let strip = compose_grid(panels, 4, 220, 165)
+    save_png(dir, "hero-pipeline.png", strip)
+}
+
+// ============================================================================
+// 2. STEP 1: CREATING & DRAWING ON A CANVAS
+// ============================================================================
+
+fn gen_step_01_create(dir: String) {
+    // Left panel: pure 2D drawing primitives with alpha blending
+    let prim = image.Image.new(360, 220, 4) !!
+    prim.fill(.{ 16, 20, 30, 255 })
+
+    // Subtle coordinate grid
+    let gx: uint = 20
+    while gx < 360 {
+        prim.draw_line(gx.to(int), 0, gx.to(int), 219, .{ 32, 38, 56, 255 })
+        gx += 20
+    }
+    let gy: uint = 20
+    while gy < 220 {
+        prim.draw_line(0, gy.to(int), 359, gy.to(int), .{ 32, 38, 56, 255 })
+        gy += 20
+    }
+
+    // Translucent overlapping color circles (alpha-blended Venn diagram)
+    prim.fill_circle(120, 102, 54, .{ 244, 72, 132, 175 })
+    prim.fill_circle(166, 102, 54, .{ 56, 212, 248, 175 })
+    prim.fill_circle(143, 144, 54, .{ 250, 208, 68, 175 })
+    prim.draw_circle(120, 102, 54, .{ 255, 180, 205, 220 })
+    prim.draw_circle(166, 102, 54, .{ 180, 240, 255, 220 })
+    prim.draw_circle(143, 144, 54, .{ 255, 240, 170, 220 })
+
+    // Crisp geometric rectangles & diagonal rays on the right half
+    blit_rect_alpha(prim, 236, 36, 92, 62, .{ 122, 162, 247, 55 })
+    prim.draw_rect(236, 36, 92, 62, .{ 122, 162, 247, 255 }, 2)
+    prim.draw_rect(250, 50, 64, 34, .{ 166, 227, 161, 255 }, 1)
+    prim.draw_line(236, 124, 328, 184, .{ 249, 226, 175, 255 })
+    prim.draw_line(236, 184, 328, 124, .{ 203, 166, 247, 255 })
+    prim.draw_circle(282, 154, 24, .{ 148, 226, 213, 255 })
+    prim.fill_circle(282, 154, 6, .{ 255, 255, 255, 255 })
+
+    // Right panel: synthesized twilight scene
+    let scene_big = make_scene(360, 220)
+
+    let panels = Array[Panel]{
+        Panel { img: prim, label: "2D PRIMITIVES & ALPHA" },
+        Panel { img: scene_big, label: "PROCEDURAL GRADIENT SCENE", accent: true }
+    }
+    let grid = compose_grid(panels, 2, 360, 220)
+    save_png(dir, "step-01-create.png", grid)
+}
+
+// ============================================================================
+// 3. STEP 2: RESIZE, COVER, CONTAIN, CROP & FILTER COMPARISON
+// ============================================================================
+
+fn gen_step_02_resize_crop(dir: String, scene: image.Image) {
+    let cov = scene.cover(156, 156, image.Filter.lanczos) !!
+    let cont = scene.contain(214, 156, .{ 24, 30, 46, 255 }, image.Filter.lanczos) !!
+    let cropped = scene.crop(116, 22, 112, 88) !!
+    let zoomed = cropped.resize(214, 156, image.Filter.lanczos) !!
+
+    // Split closeup: tiny 40x32 crop upscaled ~5x with Nearest (left) vs Lanczos (right)
+    let tiny = scene.crop(132, 42, 40, 32) !!
+    let up_nearest = tiny.resize(214, 156, image.Filter.nearest) !!
+    let up_lanczos = tiny.resize(214, 156, image.Filter.lanczos) !!
+    let split = up_nearest.clone()
+    let right_half = up_lanczos.crop(107, 0, 107, 156) !!
+    split.blit(right_half, 107, 0, false)
+    split.fill_rect(106, 0, 2, 156, .{ 255, 255, 255, 230 })
+    blit_rect_alpha(split, 8, 8, 56, 15, .{ 15, 17, 23, 210 })
+    draw_text(split, 13, 12, "NEAREST", 1, .{ 250, 180, 135, 255 })
+    blit_rect_alpha(split, 150, 8, 56, 15, .{ 15, 17, 23, 210 })
+    draw_text(split, 155, 12, "LANCZOS", 1, .{ 138, 196, 255, 255 })
+
+    let panels = Array[Panel]{
+        Panel { img: cov, label: "COVER(156,156)" },
+        Panel { img: cont, label: "CONTAIN(214,156)" },
+        Panel { img: zoomed, label: "CROP + RESIZE" },
+        Panel { img: split, label: "NEAREST/LANCZOS", accent: true }
+    }
+    let strip = compose_grid(panels, 4, 214, 156)
+    save_png(dir, "step-02-resize-crop.png", strip)
+}
+
+// ============================================================================
+// 4. STEP 3: COLOR & BLUR FILTERS (2x3 grid)
+// ============================================================================
+
+fn gen_step_03_filters(dir: String, scene: image.Image) {
+    let base = scene.cover(240, 160) !!
+    let gray = base.grayscale()
+    let sep = base.sepia(1.0)
+    let punch = base.brightness(26).contrast(1.45)
+    let inv = base.invert()
+    let blurred = base.blur(3.5)
+
+    let panels = Array[Panel]{
+        Panel { img: base, label: "ORIGINAL", accent: true },
+        Panel { img: gray, label: "GRAYSCALE()" },
+        Panel { img: sep, label: "SEPIA(1.0)" },
+        Panel { img: punch, label: "BRIGHT + CONTRAST" },
+        Panel { img: inv, label: "INVERT()" },
+        Panel { img: blurred, label: "BLUR(3.5)" }
+    }
+    let grid = compose_grid(panels, 3, 240, 160)
+    save_png(dir, "step-03-filters.png", grid)
+}
+
+// ============================================================================
+// 5. STEP 4: ALPHA COMPOSITING, BLEND MODES & WATERMARKS
+// ============================================================================
+
+fn make_watermark_badge() image.Image {
+    let badge = image.Image.new(98, 32, 4) !!
+    // Frosted dark translucent pill with accent border
+    badge.fill(.{ 14, 18, 28, 190 })
+    badge.draw_rect(0, 0, 98, 32, .{ 122, 162, 247, 235 }, 1, false)
+    // Emblem circle on left
+    badge.fill_circle(17, 16, 8, .{ 122, 162, 247, 235 })
+    badge.fill_circle(17, 16, 3, .{ 255, 245, 190, 255 })
+    // Crisp text
+    draw_text(badge, 34, 9, "VALK", 2, .{ 238, 244, 255, 250 })
+    return badge
+}
+
+fn make_blend_overlay(w: uint, h: uint) image.Image {
+    let ov = image.Image.new(w, h, 4) !!
+    // Smooth diagonal teal-to-magenta gradient with bright geometric rings
+    let y: uint = 0
+    while y < h {
+        let x: uint = 0
+        while x < w {
+            let t = (x.to(float) / w.to(float) + y.to(float) / h.to(float)) * 0.5
+            let r = lerp_u8(40, 255, t)
+            let g = lerp_u8(225, 70, t)
+            let b = lerp_u8(230, 195, t)
+            ov.set_pixel(x, y, .{ r, g, b, 255 })
+            x++
+        }
+        y++
+    }
+    ov.fill_circle((w / 2).to(int), (h / 2).to(int), h / 3, .{ 255, 235, 110, 210 })
+    ov.draw_circle((w / 2).to(int), (h / 2).to(int), h / 3 + 8, .{ 255, 255, 255, 220 })
+    return ov
+}
+
+fn gen_step_04_composite(dir: String, scene: image.Image) {
+    let base = scene.cover(214, 160) !!
+    let badge = make_watermark_badge()
+    let overlay = make_blend_overlay(214, 160)
+
+    let p_wm = base.clone()
+    p_wm.composite(badge, 104, 116, image.BlendMode.src_over, 0.94)
+
+    let p_mul = base.clone()
+    p_mul.composite(overlay, 0, 0, image.BlendMode.multiply, 0.85)
+
+    let p_scr = base.clone()
+    p_scr.composite(overlay, 0, 0, image.BlendMode.screen, 0.72)
+
+    let p_dif = base.clone()
+    p_dif.composite(overlay, 0, 0, image.BlendMode.difference, 0.85)
+
+    let panels = Array[Panel]{
+        Panel { img: p_wm, label: "WATERMARK", accent: true },
+        Panel { img: p_mul, label: "MULTIPLY(0.85)" },
+        Panel { img: p_scr, label: "SCREEN(0.72)" },
+        Panel { img: p_dif, label: "DIFFERENCE(0.85)" }
+    }
+    let strip = compose_grid(panels, 4, 214, 160)
+    save_png(dir, "step-04-composite.png", strip)
+}
+
+// ============================================================================
+// 6. GALLERY: GEOMETRY & ROTATION TRANSFORMS
+// ============================================================================
+
+fn gen_gallery_transforms(dir: String, scene: image.Image) {
+    let base = scene.cover(214, 160) !!
+    let fh = base.flip_horizontal()
+    let r90 = base.rotate_90()
+    let r180 = base.rotate_180()
+
+    let panels = Array[Panel]{
+        Panel { img: base, label: "ORIGINAL", accent: true },
+        Panel { img: fh, label: "FLIP_HORIZONTAL" },
+        Panel { img: r90, label: "ROTATE_90()" },
+        Panel { img: r180, label: "ROTATE_180()" }
+    }
+    let strip = compose_grid(panels, 4, 214, 160)
+    save_png(dir, "gallery-transforms.png", strip)
+}
+
+// ============================================================================
+// 7. GALLERY: COLOR & TONE ADJUSTMENTS
+// ============================================================================
+
+fn gen_gallery_color_tone(dir: String, scene: image.Image) {
+    let base = scene.cover(210, 160) !!
+    let hue = base.hue_rotate(140.0)
+    let sat = base.saturate(2.0)
+    let gam = base.gamma(1.9)
+    let thr = base.threshold(118)
+
+    let panels = Array[Panel]{
+        Panel { img: hue, label: "HUE_ROTATE(140)" },
+        Panel { img: sat, label: "SATURATE(2.0)" },
+        Panel { img: gam, label: "GAMMA(1.9)" },
+        Panel { img: thr, label: "THRESHOLD(118)" }
+    }
+    let strip = compose_grid(panels, 4, 210, 160)
+    save_png(dir, "gallery-color-tone.png", strip)
+}
+
+// ============================================================================
+// 8. GALLERY: BLUR, SHARPEN & 2D CONVOLUTION
+// ============================================================================
+
+fn gen_gallery_convolution(dir: String, scene: image.Image) {
+    let base = scene.cover(210, 160) !!
+    let bbox = base.blur_box(4)
+    let bgauss = base.blur(3.5)
+    let sharp = base.sharpen(2.6, 1.2)
+
+    // 3x3 Laplacian edge detection kernel
+    let edge_kernel: [float x 9] = {
+        -1.0, -1.0, -1.0,
+        -1.0,  8.0, -1.0,
+        -1.0, -1.0, -1.0
+    }
+    let edges = base.convolve(edge_kernel, 3, 3) !!
+
+    let panels = Array[Panel]{
+        Panel { img: bbox, label: "BLUR_BOX(4)" },
+        Panel { img: bgauss, label: "BLUR(3.5)" },
+        Panel { img: sharp, label: "SHARPEN(2.6)" },
+        Panel { img: edges, label: "CONVOLVE (EDGES)", accent: true }
+    }
+    let strip = compose_grid(panels, 4, 210, 160)
+    save_png(dir, "gallery-convolution.png", strip)
+}
+
+// ============================================================================
+// 9. GALLERY: IMAGE ANALYSIS (HISTOGRAM, SWATCHES, DIFF MAP)
+// ============================================================================
+
+fn render_histogram_card(src: image.Image, w: uint, h: uint) image.Image {
+    let hist = src.histogram()
+    let out = image.Image.new(w, h, 4) !!
+    out.fill(.{ 16, 19, 28, 255 })
+
+    // Subtle horizontal grid lines
+    let gy: uint = 32
+    while gy < h {
+        out.draw_line(0, gy.to(int), w.to(int) - 1, gy.to(int), .{ 28, 34, 48, 255 })
+        gy += 32
+    }
+
+    // Find peak bin count (clamping extremes slightly so body is readable)
+    let max_bin: uint = 1
+    let i: uint = 4
+    while i < 252 {
+        if hist.r[i] > max_bin : max_bin = hist.r[i]
+        if hist.g[i] > max_bin : max_bin = hist.g[i]
+        if hist.b[i] > max_bin : max_bin = hist.b[i]
+        if hist.luma[i] > max_bin : max_bin = hist.luma[i]
+        i++
+    }
+
+    let pad_x: uint = 6
+    let chart_w = w - pad_x * 2
+    let chart_h = h - 18
+    let base_y = h - 8
+
+    let x: uint = 0
+    while x < chart_w {
+        let bin = (x * 255) / (chart_w - 1)
+        let hr = (hist.r[bin] * chart_h) / max_bin
+        let hg = (hist.g[bin] * chart_h) / max_bin
+        let hb = (hist.b[bin] * chart_h) / max_bin
+        let hl = (hist.luma[bin] * chart_h) / max_bin
+        if hr > chart_h : hr = chart_h
+        if hg > chart_h : hg = chart_h
+        if hb > chart_h : hb = chart_h
+        if hl > chart_h : hl = chart_h
+
+        let px = (pad_x + x).to(int)
+        if hr > 0 : out.draw_line(px, base_y.to(int), px, (base_y - hr).to(int), .{ 248, 86, 112, 115 })
+        if hg > 0 : out.draw_line(px, base_y.to(int), px, (base_y - hg).to(int), .{ 126, 226, 148, 115 })
+        if hb > 0 : out.draw_line(px, base_y.to(int), px, (base_y - hb).to(int), .{ 104, 168, 255, 125 })
+        if hl > 0 : out.draw_pixel(px, (base_y - hl).to(int), .{ 245, 248, 255, 235 })
+        x++
+    }
+
+    out.draw_line(pad_x.to(int), base_y.to(int), (w - pad_x).to(int), base_y.to(int), .{ 72, 82, 110, 255 })
+    draw_text(out, 10, 8, "R", 1, .{ 252, 110, 132, 255 })
+    draw_text(out, 24, 8, "G", 1, .{ 138, 232, 156, 255 })
+    draw_text(out, 38, 8, "B", 1, .{ 118, 178, 255, 255 })
+    draw_text(out, 54, 8, "LUMA", 1, .{ 235, 242, 255, 240 })
+    return out
+}
+
+fn amplify_diff(img: image.Image, gain: uint) image.Image {
+    let out = img.clone()
+    let p = out.pixels
+    let i: uint = 0
+    while i < p.length {
+        let r = p[i].to(uint) * gain
+        let g = p[i + 1].to(uint) * gain
+        let b = p[i + 2].to(uint) * gain
+        p[i] = (r > 255 ? 255 : r).to(u8)
+        p[i + 1] = (g > 255 ? 255 : g).to(u8)
+        p[i + 2] = (b > 255 ? 255 : b).to(u8)
+        p[i + 3] = 255
+        i += 4
+    }
+    return out
+}
+
+fn gen_gallery_analysis(dir: String, scene: image.Image) {
+    let base = scene.cover(268, 175) !!
+    let avg = base.average_color()
+    let dom = base.dominant_color()
+
+    // Panel 1: Source with average_color() & dominant_color() swatch bar overlaid at bottom
+    let swatch_card = base.clone()
+    blit_rect_alpha(swatch_card, 8, 134, 252, 33, .{ 14, 17, 25, 224 })
+    swatch_card.draw_rect(8, 134, 252, 33, .{ 72, 84, 114, 240 }, 1, false)
+    // Average color swatch
+    swatch_card.fill_rect(15, 141, 19, 19, .{ avg.r, avg.g, avg.b, 255 })
+    swatch_card.draw_rect(15, 141, 19, 19, .{ 255, 255, 255, 190 }, 1, false)
+    draw_text(swatch_card, 40, 147, "AVERAGE", 1, .{ 220, 228, 245, 255 })
+    // Dominant color swatch
+    swatch_card.fill_rect(136, 141, 19, 19, .{ dom.r, dom.g, dom.b, 255 })
+    swatch_card.draw_rect(136, 141, 19, 19, .{ 255, 255, 255, 190 }, 1, false)
+    draw_text(swatch_card, 161, 147, "DOMINANT", 1, .{ 220, 228, 245, 255 })
+
+    // Panel 2: Real 256-bin histogram rendered from base.histogram()
+    let hist_card = render_histogram_card(base, 268, 175)
+
+    // Panel 3: Real diff() between original and blurred, amplified 5x for visual clarity
+    let blurred = base.blur(2.5)
+    let diff_img = base.diff(blurred) !!
+    let diff_vis = amplify_diff(diff_img, 5)
+
+    let panels = Array[Panel]{
+        Panel { img: swatch_card, label: "AVG & DOMINANT COLOR" },
+        Panel { img: hist_card, label: "HISTOGRAM() 256-BIN", accent: true },
+        Panel { img: diff_vis, label: "DIFF() VS BLUR(2.5)" }
+    }
+    let strip = compose_grid(panels, 3, 268, 175)
+    save_png(dir, "gallery-analysis.png", strip)
+}
+
+fn main() {
+    let out_dir = "site/images"
+    fs.create_dir_all(out_dir) ! panic("Failed to create " + out_dir)
+    println("Generating valk-image documentation PNGs into " + out_dir + "...")
+
+    let scene = make_scene(280, 210)
+
+    gen_hero_pipeline(out_dir, scene)
+    gen_step_01_create(out_dir)
+    gen_step_02_resize_crop(out_dir, scene)
+    gen_step_03_filters(out_dir, scene)
+    gen_step_04_composite(out_dir, scene)
+    gen_gallery_transforms(out_dir, scene)
+    gen_gallery_color_tone(out_dir, scene)
+    gen_gallery_convolution(out_dir, scene)
+    gen_gallery_analysis(out_dir, scene)
+
+    println("Done! Generated 9 real valk-image PNG assets.")
+}
