@@ -18,7 +18,7 @@ vman install github.com/0xlorenz/valk-image
 
 Read any supported format, resize cleanly, apply filters, and write by extension:
 
-```valk
+```v
 use image
 
 fn main() {
@@ -54,7 +54,7 @@ Alongside the simple allocating APIs, `valk-image` provides zero-copy, buffer-re
 | Buffer-reusing ops | `img.crop(...)`, `img.to_rgba()`, `img.blur(sigma)` | `crop_into`, `convert_into`, `resize_into`, `blur_into`, `blur_box_into` |
 | In-place transforms | `img.flip_horizontal()`, `img.grayscale()`, `img.contrast(1.2)` | `flip_*_in_place`, `rotate_180_in_place`, `*_in_place` on all color &amp; alpha ops |
 
-```valk
+```v
 use image
 use valk.io
 
