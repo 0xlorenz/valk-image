@@ -161,10 +161,10 @@ fn main() {
 
           <figure class="term-figure">
             <div class="term-frame">
-              <img src="images/step-02-resize-crop.png" alt="Step 2 output: cover(156,156), contain(214,156), crop + resize, and Nearest vs Lanczos comparison" loading="lazy" />
+              <img src="images/step-02-resize-crop.png" alt="Step 2 output: 2:1 banner into a 180x180 square using cover(180,180) vs contain(180,180,bg), plus crop + resize and Nearest vs Lanczos" loading="lazy" />
             </div>
             <figcaption class="term-caption">
-              <span>Output of Step 2 — aspect-preserving framing and filter kernel comparison</span>
+              <span>Output of Step 2 — a wide 2:1 scene fitted into a 180&times;180 square: <code>cover</code> fills edge-to-edge (cropping sides), while <code>contain</code> keeps the whole scene and fills top/bottom bars with <code>bg</code></span>
               <span>Click to zoom</span>
             </figcaption>
           </figure>
@@ -176,17 +176,17 @@ fn main() {
             </div>
             <pre><code class="lang-valk">use image
 
-fn process(src: image.Image) !image.ImageError {
-    // Square thumbnail (scales and center-crops overflow)
-    let square = src.cover(156, 156, image.Filter.lanczos) !>
+fn process(wide: image.Image) !image.ImageError {
+    // Wide 2:1 photo into a 180x180 square: fills edge-to-edge, crops left/right overflow
+    let square = wide.cover(180, 180, image.Filter.lanczos) !>
 
-    // Letterboxed preview on a dark slate background
-    let boxed = src.contain(214, 156, .{ 24, 30, 46, 255 }) !>
+    // Same 2:1 photo into 180x180: keeps full width visible, pads top/bottom with slate blue
+    let boxed = wide.contain(180, 180, .{ 44, 56, 84, 255 }) !>
 
     // Extract a detail region and upscale smoothly vs pixel-art nearest
-    let detail = src.crop(116, 22, 112, 88) !>
-    let smooth = detail.resize(214, 156, image.Filter.lanczos) !>
-    let blocky = detail.resize(214, 156, image.Filter.nearest) !>
+    let detail = wide.crop(116, 22, 112, 88) !>
+    let smooth = detail.resize(180, 180, image.Filter.lanczos) !>
+    let blocky = detail.resize(180, 180, image.Filter.nearest) !>
 
     square.write("square.png") !>
     boxed.write("boxed.png") !>
