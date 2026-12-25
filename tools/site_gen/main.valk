@@ -843,31 +843,35 @@ fn gen_step_01_create(dir: String) {
 // ============================================================================
 
 fn gen_step_02_resize_crop(dir: String, scene: image.Image) {
-    let cov = scene.cover(156, 156, image.Filter.lanczos) !!
-    let cont = scene.contain(214, 156, .{ 24, 30, 46, 255 }, image.Filter.lanczos) !!
+    // Use a wide 2:1 source image into a 180x180 square box so the difference between
+    // cover (fills square, crops sides) and contain (keeps full width, adds top/bottom bg bars)
+    // is immediately obvious!
+    let wide = make_scene(360, 180)
+    let cov = wide.cover(180, 180, image.Filter.lanczos) !!
+    let cont = wide.contain(180, 180, .{ 44, 56, 84, 255 }, image.Filter.lanczos) !!
     let cropped = scene.crop(116, 22, 112, 88) !!
-    let zoomed = cropped.resize(214, 156, image.Filter.lanczos) !!
+    let zoomed = cropped.resize(180, 180, image.Filter.lanczos) !!
 
-    // Split closeup: tiny 40x32 crop upscaled ~5x with Nearest (left) vs Lanczos (right)
-    let tiny = scene.crop(132, 42, 40, 32) !!
-    let up_nearest = tiny.resize(214, 156, image.Filter.nearest) !!
-    let up_lanczos = tiny.resize(214, 156, image.Filter.lanczos) !!
+    // Split closeup: tiny 40x40 crop upscaled ~4.5x with Nearest (left) vs Lanczos (right)
+    let tiny = scene.crop(132, 38, 40, 40) !!
+    let up_nearest = tiny.resize(180, 180, image.Filter.nearest) !!
+    let up_lanczos = tiny.resize(180, 180, image.Filter.lanczos) !!
     let split = up_nearest.clone()
-    let right_half = up_lanczos.crop(107, 0, 107, 156) !!
-    split.blit(right_half, 107, 0, false)
-    split.fill_rect(106, 0, 2, 156, .{ 255, 255, 255, 230 })
-    blit_rect_alpha(split, 8, 8, 56, 15, .{ 15, 17, 23, 210 })
-    draw_text(split, 13, 12, "NEAREST", 1, .{ 250, 180, 135, 255 })
-    blit_rect_alpha(split, 150, 8, 56, 15, .{ 15, 17, 23, 210 })
-    draw_text(split, 155, 12, "LANCZOS", 1, .{ 138, 196, 255, 255 })
+    let right_half = up_lanczos.crop(90, 0, 90, 180) !!
+    split.blit(right_half, 90, 0, false)
+    split.fill_rect(89, 0, 2, 180, .{ 255, 255, 255, 230 })
+    blit_rect_alpha(split, 6, 8, 56, 15, .{ 15, 17, 23, 210 })
+    draw_text(split, 11, 12, "NEAREST", 1, .{ 250, 180, 135, 255 })
+    blit_rect_alpha(split, 118, 8, 56, 15, .{ 15, 17, 23, 210 })
+    draw_text(split, 123, 12, "LANCZOS", 1, .{ 138, 196, 255, 255 })
 
     let panels = Array[Panel]{
-        Panel { img: cov, label: "COVER(156,156)" },
-        Panel { img: cont, label: "CONTAIN(214,156)" },
+        Panel { img: cov, label: "COVER(180,180)" },
+        Panel { img: cont, label: "CONTAIN(180,180)" },
         Panel { img: zoomed, label: "CROP + RESIZE" },
         Panel { img: split, label: "NEAREST/LANCZOS", accent: true }
     }
-    let strip = compose_grid(panels, 4, 214, 156)
+    let strip = compose_grid(panels, 4, 180, 180)
     save_png(dir, "step-02-resize-crop.png", strip)
 }
 

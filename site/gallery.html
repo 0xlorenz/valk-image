@@ -138,11 +138,12 @@ img.draw_line(236, 124, 328, 184, .{ 249, 226, 175, 255 })</code></pre>
               <span>Resize &amp; Crop</span>
               <button type="button" class="copy-btn">Copy</button>
             </div>
-            <pre><code class="lang-valk">let cov  = src.cover(156, 156, image.Filter.lanczos) !>
-let cont = src.contain(214, 156, .{ 24, 30, 46, 255 }) !>
-let crop = src.crop(116, 22, 112, 88) !>
-let up_n = crop.resize(214, 156, image.Filter.nearest) !>
-let up_l = crop.resize(214, 156, image.Filter.lanczos) !></code></pre>
+            <pre><code class="lang-valk">// Wide 2:1 source fitted into a 180x180 square
+let cov  = wide.cover(180, 180, image.Filter.lanczos) !>
+let cont = wide.contain(180, 180, .{ 44, 56, 84, 255 }) !>
+let crop = wide.crop(116, 22, 112, 88) !>
+let up_n = crop.resize(180, 180, image.Filter.nearest) !>
+let up_l = crop.resize(180, 180, image.Filter.lanczos) !></code></pre>
           </div>
         </section>
 
