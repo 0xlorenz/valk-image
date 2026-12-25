@@ -146,9 +146,17 @@ fn main() {
             <h2>Resize, Cover, Contain &amp; Crop</h2>
           </div>
           <p>
-            Choose the sizing helper that matches your layout: <code>cover()</code> fills the target box and trims overflow evenly,
-            <code>contain()</code> fits inside with padding, <code>fit()</code> preserves proportions without upscaling, and <code>crop()</code> extracts a sub-rectangle.
-            All resizers premultiply alpha automatically for RGBA images and support 5 filters: <code>nearest</code>, <code>box</code>, <code>bilinear</code>, <code>bicubic</code>, and <code>lanczos</code>.
+            Different layouts need different framing behavior so images never look stretched or squished:
+          </p>
+          <ul class="simple-list" style="margin-bottom: 18px;">
+            <li><strong><code>cover(w, h)</code></strong> — Fills the exact target box without distortion by scaling up and center-cropping any overflow. Ideal for square avatars, cards, and hero banners.</li>
+            <li><strong><code>contain(w, h, bg)</code></strong> — Fits the entire image inside the target box and pads any leftover space with a solid background color (letterboxing).</li>
+            <li><strong><code>fit(max_w, max_h)</code></strong> — Shrinks an image down to fit within maximum bounds while keeping its original aspect ratio (never stretches or pads).</li>
+            <li><strong><code>crop(x, y, w, h)</code></strong> — Cuts out an exact rectangular region starting at <code>(x, y)</code>.</li>
+            <li><strong><code>resize(w, h, filter)</code></strong> — Scales directly to exact dimensions using a chosen resampling filter: <code>lanczos</code> for sharp photos (default), <code>bilinear</code>/<code>bicubic</code> for faster general resizing, or <code>nearest</code> to keep crisp hard edges on pixel art.</li>
+          </ul>
+          <p>
+            Transparent PNG/WebP edges stay clean without dark fringes because RGBA pixels are automatically premultiplied during resampling.
           </p>
 
           <figure class="term-figure">
@@ -242,11 +250,16 @@ fn apply_filters(src: image.Image) !image.ImageError {
         <section id="step-4" class="doc-section">
           <span class="step-label">STEP 4</span>
           <div class="section-heading">
-            <h2>Alpha Compositing &amp; Watermarks</h2>
+            <h2>Adding a Watermark &amp; Blend Modes</h2>
           </div>
           <p>
-            Use <code>blit()</code> for fast source-over stamping, or <code>composite(src, x, y, mode, opacity)</code> for Porter-Duff and Photoshop-style blend modes:
-            <code>src_over</code>, <code>copy</code>, <code>multiply</code>, <code>screen</code>, <code>overlay</code>, <code>darken</code>, <code>lighten</code>, <code>add</code>, and <code>difference</code>.
+            To stamp a logo or watermark onto a photo: load both images, scale the watermark proportionally to the photo with <code>fit()</code>,
+            calculate the corner coordinates with padding, and composite it with <code>BlendMode.src_over</code> and an opacity between <code>0.0</code> and <code>1.0</code>.
+            Coordinates outside the canvas are clipped automatically, so overlays never crash at the edges.
+          </p>
+          <p>
+            For creative color effects, swap <code>src_over</code> for another <code>BlendMode</code>: <code>multiply</code> darkens and tints shadows,
+            <code>screen</code> adds soft light leaks and glows, <code>overlay</code> boosts contrast, and <code>difference</code> highlights pixel changes.
           </p>
 
           <figure class="term-figure">
@@ -254,35 +267,44 @@ fn apply_filters(src: image.Image) !image.ImageError {
               <img src="images/step-04-composite.png" alt="Step 4 output: Watermark src_over, Multiply, Screen, and Difference blend modes" loading="lazy" />
             </div>
             <figcaption class="term-caption">
-              <span>Output of Step 4 — translucent RGBA watermark and blend modes</span>
+              <span>Output of Step 4 — semi-transparent watermark in the bottom-right corner, plus Multiply, Screen, and Difference blends</span>
               <span>Click to zoom</span>
             </figcaption>
           </figure>
 
           <div class="code-block">
             <div class="code-header">
-              <span>composite.valk</span>
+              <span>watermark.valk — Complete watermark example</span>
               <button type="button" class="copy-btn">Copy</button>
             </div>
             <pre><code class="lang-valk">use image
 
-fn add_watermark(photo: image.Image, badge: image.Image, glow: image.Image) !image.ImageError {
-    // 1. Stamp a semi-transparent RGBA watermark in the bottom-right corner
-    let watermarked = photo.clone()
-    let x = photo.width.to(int) - badge.width.to(int) - 12
-    let y = photo.height.to(int) - badge.height.to(int) - 12
-    watermarked.composite(badge, x, y, image.BlendMode.src_over, 0.94)
+fn watermark_photo(photo_path: String, logo_path: String, out_path: String) !image.ImageError {
+    // 1. Load the base photo (convert to RGBA so alpha blending works cleanly)
+    let photo = image.read(photo_path) !>
+    let canvas = photo.to_rgba()
 
-    // 2. Stylize with Multiply, Screen, or Difference blend modes
-    let moody = photo.clone()
-    moody.composite(glow, 0, 0, image.BlendMode.multiply, 0.85)
+    // 2. Load a transparent PNG logo and scale it to at most 25% of the photo size
+    let raw_logo = image.read(logo_path) !>
+    let logo = raw_logo.to_rgba().fit(canvas.width / 4, canvas.height / 4) !>
 
-    let dreamy = photo.clone()
-    dreamy.composite(glow, 0, 0, image.BlendMode.screen, 0.72)
+    // 3. Place it in the bottom-right corner with 16px padding
+    let pad: int = 16
+    let x = canvas.width.to(int) - logo.width.to(int) - pad
+    let y = canvas.height.to(int) - logo.height.to(int) - pad
 
-    watermarked.write("watermarked.png") !>
-    moody.write("multiply.png") !>
-    dreamy.write("screen.png") !>
+    // 4. Blend onto the photo at 55% opacity (0.55)
+    canvas.composite(logo, x, y, image.BlendMode.src_over, 0.55)
+
+    // 5. Flatten if saving as JPEG (JPEG has no alpha channel) and write to disk
+    canvas.flatten().write(out_path) !>
+}
+
+// Tip: want a full-frame color wash or glow instead? Use multiply or screen:
+fn apply_glow(photo: image.Image, glow_overlay: image.Image) image.Image {
+    let out = photo.to_rgba()
+    out.composite(glow_overlay, 0, 0, image.BlendMode.screen, 0.7)
+    return out
 }</code></pre>
           </div>
         </section>

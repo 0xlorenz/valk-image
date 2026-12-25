@@ -113,7 +113,19 @@ img.draw_line(236, 124, 328, 184, .{ 249, 226, 175, 255 })</code></pre>
             <h2>Resize, Cover, Contain &amp; Crop</h2>
             <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/resize.valk" target="_blank" rel="noopener">src/resize.valk ↗</a>
           </div>
-          <p>Premultiplied-alpha resampling with <code>Filter.nearest</code>, <code>box</code>, <code>bilinear</code>, <code>bicubic</code>, and <code>lanczos</code>, plus aspect-aware <code>fit</code>, <code>cover</code>, <code>contain</code>, <code>crop</code>, and reusable <code>Resizer</code>.</p>
+          <p>
+            Pick the sizing mode that matches how you want your image framed:
+          </p>
+          <ul class="simple-list" style="margin-bottom: 18px;">
+            <li><strong><code>cover(w, h)</code></strong> — Scales to fill the box completely and center-crops any overflow (no distortion; great for avatars and thumbnails).</li>
+            <li><strong><code>contain(w, h, bg)</code></strong> — Fits the full image inside the box and fills leftover letterbox bars with <code>bg</code>.</li>
+            <li><strong><code>fit(max_w, max_h)</code></strong> — Scales down to stay within bounds while keeping the original aspect ratio (no cropping or padding).</li>
+            <li><strong><code>crop(x, y, w, h)</code></strong> — Extracts a sub-rectangle from the image.</li>
+            <li><strong><code>resize(w, h, filter)</code></strong> — Resizes to exact dimensions. Use <code>Filter.lanczos</code> for crisp photos, <code>bilinear</code>/<code>bicubic</code> for fast scaling, or <code>nearest</code> to preserve sharp pixel-art edges.</li>
+          </ul>
+          <p>
+            For transparent RGBA images, alpha is premultiplied automatically during resampling so transparent edges stay clean without dark halos.
+          </p>
 
           <figure class="term-figure">
             <div class="term-frame">
@@ -167,7 +179,7 @@ let bordered = src.pad(8, 8, 8, 8, .{ 22, 26, 36, 255 }) !></code></pre>
             <h2>Grayscale, Sepia, Brightness, Contrast &amp; Invert</h2>
             <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/filters.valk" target="_blank" rel="noopener">src/filters.valk ↗</a>
           </div>
-          <p>LUT- and fixed-point-accelerated color adjustments that preserve alpha on RGBA images. Every method has a zero-allocation <code>*_in_place()</code> twin.</p>
+          <p>Common photo adjustments that keep transparency intact on RGBA images. Every method returns a new image by default, or use the matching <code>*_in_place()</code> method (e.g. <code>grayscale_in_place()</code>) to edit directly without extra allocations.</p>
 
           <figure class="term-figure">
             <div class="term-frame">
@@ -193,7 +205,7 @@ let inv   = src.invert()</code></pre>
             <h2>Hue Rotate, Saturate, Gamma &amp; Threshold</h2>
             <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/filters.valk" target="_blank" rel="noopener">src/filters.valk ↗</a>
           </div>
-          <p>W3C luminance-preserving <code>hue_rotate(degrees)</code>, <code>saturate(factor)</code>, midtone <code>gamma(value)</code> curves, and Rec. 601 binarization via <code>threshold(cutoff)</code>.</p>
+          <p>Shift colors around the color wheel with <code>hue_rotate(degrees)</code>, boost or mute color intensity with <code>saturate(factor)</code>, brighten or darken midtones with <code>gamma(value)</code>, or convert to pure black-and-white with <code>threshold(cutoff)</code>.</p>
 
           <figure class="term-figure">
             <div class="term-frame">
@@ -219,7 +231,7 @@ let binary  = src.threshold(118)</code></pre>
             <h2>Box Blur, Gaussian Blur, Sharpen &amp; 2D Convolution</h2>
             <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/filters.valk" target="_blank" rel="noopener">src/filters.valk ↗</a>
           </div>
-          <p>Separable O(W&times;H) <code>blur_box()</code>, premultiplied Gaussian <code>blur()</code>, unsharp-mask <code>sharpen(amount, sigma, threshold)</code>, and custom row-major <code>convolve()</code> kernels for edge detection or embossing.</p>
+          <p>Use <code>blur_box(radius)</code> when you want a very fast soft blur, <code>blur(sigma)</code> for smooth photographic Gaussian blur, <code>sharpen(amount, sigma)</code> to restore crispness after resizing, or <code>convolve()</code> with a custom kernel for edge detection and embossing.</p>
 
           <figure class="term-figure">
             <div class="term-frame">
@@ -248,10 +260,14 @@ let edges = src.convolve(edge_kernel, 3, 3) !></code></pre>
         <!-- 7. COMPOSITING -->
         <section id="compositing" class="doc-section widget-item" data-cat="composite">
           <div class="section-heading">
-            <h2>Alpha Compositing &amp; Blend Modes</h2>
+            <h2>Watermarks, Compositing &amp; Blend Modes</h2>
             <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/draw.valk" target="_blank" rel="noopener">src/draw.valk ↗</a>
           </div>
-          <p>Layer overlays and watermarks at arbitrary coordinates with clipping, per-layer opacity, and 9 <code>BlendMode</code>s: <code>src_over</code>, <code>copy</code>, <code>multiply</code>, <code>screen</code>, <code>overlay</code>, <code>darken</code>, <code>lighten</code>, <code>add</code>, and <code>difference</code>.</p>
+          <p>
+            Layer one image onto another with <code>composite(overlay, x, y, mode, opacity)</code>.
+            For a watermark, load a transparent PNG logo, scale it with <code>fit()</code>, place it near a corner, and blend with <code>BlendMode.src_over</code> at your desired opacity (e.g. <code>0.55</code>).
+            You can also use Photoshop-style blend modes like <code>multiply</code> (darken/tint), <code>screen</code> (light leak/glow), <code>overlay</code> (contrast), or <code>difference</code> (compare frames).
+          </p>
 
           <figure class="term-figure">
             <div class="term-frame">
@@ -261,23 +277,29 @@ let edges = src.convolve(edge_kernel, 3, 3) !></code></pre>
 
           <div class="code-block">
             <div class="code-header">
-              <span>BlendMode Compositing</span>
+              <span>Watermark &amp; Blend Modes</span>
               <button type="button" class="copy-btn">Copy</button>
             </div>
-            <pre><code class="lang-valk">canvas.composite(badge, 104, 116, image.BlendMode.src_over, 0.94)
+            <pre><code class="lang-valk">// Stamp a transparent logo in the bottom-right corner at 55% opacity
+let canvas = (image.read("photo.jpg") !>).to_rgba()
+let logo = (image.read("logo.png") !>).to_rgba().fit(canvas.width / 4, canvas.height / 4) !>
+let x = canvas.width.to(int) - logo.width.to(int) - 16
+let y = canvas.height.to(int) - logo.height.to(int) - 16
+canvas.composite(logo, x, y, image.BlendMode.src_over, 0.55)
+
+// Or blend a full-frame color/light overlay
 canvas.composite(overlay, 0, 0, image.BlendMode.multiply, 0.85)
-canvas.composite(overlay, 0, 0, image.BlendMode.screen, 0.72)
-canvas.composite(overlay, 0, 0, image.BlendMode.difference, 0.85)</code></pre>
+canvas.composite(overlay, 0, 0, image.BlendMode.screen, 0.72)</code></pre>
           </div>
         </section>
 
         <!-- 8. ANALYSIS -->
         <section id="analysis" class="doc-section widget-item" data-cat="composite">
           <div class="section-heading">
-            <h2>Histograms, Color Stats &amp; Perceptual Diff</h2>
+            <h2>Histograms, Color Stats &amp; Visual Diff</h2>
             <a class="source-link" href="https://github.com/0xlorenz/valk-image/blob/main/src/analyze.valk" target="_blank" rel="noopener">src/analyze.valk ↗</a>
           </div>
-          <p>Compute 256-bin R/G/B/A/luma <code>histogram()</code>s, extract <code>average_color()</code> and 15-bit <code>dominant_color()</code>, and compare outputs quantitatively with <code>equals(other, tolerance)</code>, <code>mse()</code>, <code>psnr()</code>, and pixelwise <code>diff()</code>.</p>
+          <p>Inspect colors or test image output automatically: extract <code>average_color()</code> and <code>dominant_color()</code> for UI theming, build brightness/color charts from <code>histogram()</code>, or compare two images in tests with <code>equals(other, tolerance)</code>, <code>psnr()</code>, and a pixelwise <code>diff()</code> map.</p>
 
           <figure class="term-figure">
             <div class="term-frame">
